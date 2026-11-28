@@ -128,6 +128,7 @@ test("slack-edit dry-run builds update payload and buttons", () => {
 const buttonsModule = await import(pathToFileURL(path.join(root, "lib/slack-buttons.mjs")).href);
 const unbuttonModule = await import(pathToFileURL(path.join(root, "lib/slack-unbutton.mjs")).href);
 const streamModule = await import(pathToFileURL(path.join(root, "lib/slack-stream.mjs")).href);
+const renderModule = await import(pathToFileURL(path.join(root, "lib/render.mjs")).href);
 
 test("slack-buttons imports and exposes hook, status and block helpers", () => {
   const argv = buttonsModule.commandArgv("aside session queue SESSION_ID {prompt}", {
@@ -141,14 +142,11 @@ test("slack-buttons imports and exposes hook, status and block helpers", () => {
   assert.equal(buttonsModule.statusTextFor("dm"), "Thinking...");
   assert.equal(buttonsModule.statusTextFor("button"), "Working...");
   if (savedStatusText !== undefined) process.env.STATUS_TEXT = savedStatusText;
-  const blocks = buttonsModule.buildClosedBlocks({
-    text: "본문",
-    blocks: [
-      { type: "markdown", text: "본문" },
-      { type: "actions", block_id: "choices", elements: [] },
-      { type: "context", block_id: "mention", elements: [] },
-    ],
-  }, "1. 선택", new Date(2026, 0, 2, 3, 4));
+  const blocks = renderModule.renderClosed([
+    { type: "markdown", text: "본문" },
+    { type: "actions", block_id: "choices", elements: [] },
+    { type: "context", block_id: "mention", elements: [] },
+  ], renderModule.selectedNote("1. 선택", new Date(2026, 0, 2, 3, 4)));
   assert.equal(blocks.some((block) => block.type === "actions"), false);
   assert.equal(blocks.some((block) => block.block_id === "mention"), false);
   assert.match(blocks.at(-1).elements[0].text, /03:04/);
@@ -245,16 +243,14 @@ test("wsIdleTimeoutMs honors SLACK_WS_IDLE_TIMEOUT_MS and falls back to 60 secon
 });
 
 test("slack-unbutton imports and rebuilds a closed message", () => {
-  const note = unbuttonModule.noteFor("직접 답함", new Date(2026, 0, 2, 3, 4));
+  assert.equal(typeof unbuttonModule.unbutton, "function");
+  const note = renderModule.noteFor("직접 답함", new Date(2026, 0, 2, 3, 4));
   assert.match(note, /Replied in text/);
-  const blocks = unbuttonModule.buildUnbuttonBlocks({
-    text: "본문",
-    blocks: [
-      { type: "markdown", text: "본문" },
-      { type: "actions", elements: [] },
-      { type: "context", block_id: "mention", elements: [] },
-    ],
-  }, note);
+  const blocks = renderModule.renderClosed([
+    { type: "markdown", text: "본문" },
+    { type: "actions", elements: [] },
+    { type: "context", block_id: "mention", elements: [] },
+  ], note);
   assert.equal(blocks[0].type, "markdown");
   assert.equal(blocks.some((block) => block.type === "actions"), false);
   assert.equal(blocks.at(-1).type, "context");
@@ -276,7 +272,7 @@ test("slack-stream imports, streams chunks in order and falls back for actions",
 
   calls.length = 0;
   const fallback = await streamModule.streamReply({
-    token: "T", channel: "C", chunks: "버튼 본문", blocks: [{ type: "actions", elements: [] }], api: fakeApi,
+    token: "T", channel: "C", thread: "TH", chunks: "버튼 본문", blocks: [{ type: "actions", elements: [] }], api: fakeApi,
   });
   assert.equal(fallback.mode, "postMessage");
   assert.deepEqual(calls.map((call) => call.method), ["chat.postMessage"]);

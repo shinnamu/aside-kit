@@ -1,53 +1,92 @@
-// contract: the 1-bit Pulse signal contract as code, for third-party UIs.
-// validateSnapshot() checks a GET /v1/snapshot body against pulse/contracts/schema.md, parts.json
-// and identity.json, so a tray icon, a status bar or a web page can prove it reads the same signal
-// without copying the Chrome extension. No network and no process access; loadContracts() only
-// reads the two JSON files next to the schema.
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+// contract: the 1-bit Pulse signal contract as code, for third-party UIs. This file has no imports
+// and touches no Node API, so a browser page, a Chrome extension or a worker can import it directly.
+// No network, no process access, no disk: the constants below are the contract, frozen inline, and
+// tests hold them equal to contracts/identity.json, contracts/parts.json and the schema.md examples.
+//
+// Two honest layers:
+//   validateSignal(signal)      only the core 1-bit fields (ok, mode, lit, headline, measuredAt, options,
+//                               and the optional measuredAtMs). Any other key is allowed.
+//   validateSnapshot(snapshot)  the signal plus the reference daemon's own fields (facts, identity, ...).
+//                               Unknown keys are allowed here too.
+// isStale(snapshot) says when a lit bit is too old to believe: stale means unknown, never lit.
 
-export const SIGNAL_MODES = Object.freeze(["aside_awake", "agent_working"]);
-export const AWAKE_SCOPES = Object.freeze(["on_close", "while_open", "sleep"]);
-export const WORKMODES = Object.freeze(["awake", "sleep"]);
-export const THEMES = Object.freeze(["dark", "light"]);
+const freeze = Object.freeze;
 
-const DEFAULT_DIR = fileURLToPath(new URL("../contracts/", import.meta.url));
+export const PULSE_CONTRACT = freeze({
+  identity: freeze({
+    displayName: "aside-pulse",
+    signalLayer: "1-bit",
+    bundleId: "com.asidepulse.host",
+    nativeHostName: "com.asidepulse.host",
+  }),
+  partsVersion: "1b",
+  partIds: freeze(["aside-pulse", "awake", "aside"]),
+  modes: freeze(["aside_awake", "agent_working"]),
+  awakeScopes: freeze(["on_close", "while_open", "sleep"]),
+  workmodes: freeze(["awake", "sleep"]),
+  themes: freeze(["dark", "light"]),
+  signalFields: freeze(["ok", "mode", "lit", "headline", "measuredAt", "options"]),
+  staleAfterMs: 120000,
+});
+
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isString = (value) => typeof value === "string";
+const isBool = (value) => typeof value === "boolean";
 
-// Read identity.json and parts.json and check that they describe a 1-bit contract.
-export function loadContracts({ dir = DEFAULT_DIR } = {}) {
-  const identity = JSON.parse(readFileSync(path.join(dir, "identity.json"), "utf8"));
-  const parts = JSON.parse(readFileSync(path.join(dir, "parts.json"), "utf8"));
-  if (!isObject(identity) || identity.signalLayer !== "1-bit") throw new TypeError("identity.json must declare signalLayer \"1-bit\"");
-  for (const key of ["displayName", "bundleId", "nativeHostName"]) {
-    if (typeof identity[key] !== "string" || !identity[key]) throw new TypeError(`identity.json is missing ${key}`);
-  }
-  if (!isObject(parts) || !Array.isArray(parts.parts) || parts.parts.length === 0) throw new TypeError("parts.json must list parts");
-  for (const part of parts.parts) {
-    const complete = isObject(part) && ["id", "name", "kind", "surface"].every((key) => typeof part[key] === "string" && part[key]);
-    if (!complete || !Array.isArray(part.commands)) throw new TypeError("every part needs id, name, kind, surface and commands");
-  }
-  return { identity, parts, modes: SIGNAL_MODES, partIds: parts.parts.map((part) => part.id) };
+function collector() {
+  const errors = [];
+  return {
+    errors,
+    fail: (where, message) => errors.push({ path: where, message }),
+    expect(where, condition, message) {
+      if (!condition) errors.push({ path: where, message });
+    },
+  };
 }
 
-// Returns { ok, errors: [{ path, message }] }. Never throws for a bad snapshot.
-export function validateSnapshot(snapshot, contracts = loadContracts()) {
-  const errors = [];
-  const fail = (where, message) => errors.push({ path: where, message });
-  const expect = (where, condition, message) => { if (!condition) fail(where, message); };
-  const isString = (value) => typeof value === "string";
-  const isBool = (value) => typeof value === "boolean";
+function checkSignal(signal, { fail, expect }) {
+  const { modes } = PULSE_CONTRACT;
+  expect("ok", signal.ok === true, "must be true");
+  expect("mode", modes.includes(signal.mode), `must be one of ${modes.join(", ")}`);
+  expect("lit", isBool(signal.lit), "must be a boolean: the signal is exactly one bit");
+  expect("headline", isString(signal.headline), "must be a string");
+  expect("measuredAt", isString(signal.measuredAt) && /^\d{2}:\d{2}$/.test(signal.measuredAt), "must be HH:MM");
+  if (signal.measuredAtMs !== undefined) {
+    expect("measuredAtMs", Number.isFinite(signal.measuredAtMs) && signal.measuredAtMs >= 0, "must be epoch milliseconds (a non-negative number)");
+  }
+  if (!Array.isArray(signal.options)) return fail("options", "must be an array");
+  const seen = new Set();
+  signal.options.forEach((option, index) => {
+    const where = `options[${index}]`;
+    if (!isObject(option)) return fail(where, "must be an object");
+    expect(`${where}.id`, modes.includes(option.id), `must be one of ${modes.join(", ")}`);
+    expect(`${where}.label`, isString(option.label), "must be a string");
+    expect(`${where}.value`, isString(option.value), "must be a string");
+    expect(`${where}.lit`, isBool(option.lit), "must be a boolean");
+    seen.add(option.id);
+  });
+  for (const mode of modes) expect("options", seen.has(mode), `must include ${mode}`);
+}
 
+// Returns { ok, errors: [{ path, message }] }. Never throws for a bad signal.
+export function validateSignal(signal) {
+  if (!isObject(signal)) return { ok: false, errors: [{ path: "$", message: "signal must be an object" }] };
+  const check = collector();
+  checkSignal(signal, check);
+  return { ok: check.errors.length === 0, errors: check.errors };
+}
+
+// Returns { ok, errors }. The core signal plus the reference daemon's fields. Never throws.
+export function validateSnapshot(snapshot) {
   if (!isObject(snapshot)) return { ok: false, errors: [{ path: "$", message: "snapshot must be an object" }] };
+  const check = collector();
+  const { fail, expect } = check;
+  const { identity: expectedIdentity, partIds, awakeScopes, workmodes, themes } = PULSE_CONTRACT;
+  checkSignal(snapshot, check);
 
-  expect("ok", snapshot.ok === true, "must be true");
-  expect("mode", SIGNAL_MODES.includes(snapshot.mode), `must be one of ${SIGNAL_MODES.join(", ")}`);
   expect("override", snapshot.override === null || isBool(snapshot.override), "must be null or a boolean");
-  expect("lit", isBool(snapshot.lit), "must be a boolean: the signal is exactly one bit");
-  for (const key of ["headline", "badge", "description"]) expect(key, isString(snapshot[key]), "must be a string");
-  expect("measuredAt", isString(snapshot.measuredAt) && /^\d{2}:\d{2}$/.test(snapshot.measuredAt), "must be HH:MM");
-  expect("theme", THEMES.includes(snapshot.theme), `must be one of ${THEMES.join(", ")}`);
+  for (const key of ["badge", "description"]) expect(key, isString(snapshot[key]), "must be a string");
+  expect("theme", themes.includes(snapshot.theme), `must be one of ${themes.join(", ")}`);
 
   const facts = snapshot.facts;
   if (!isObject(facts)) fail("facts", "must be an object");
@@ -55,7 +94,7 @@ export function validateSnapshot(snapshot, contracts = loadContracts()) {
     for (const key of ["sleepDisabled", "pmsetSleepDisabled", "caffeinateRunning", "asideRunning", "slackConnected", "daemonRunning"]) {
       expect(`facts.${key}`, isBool(facts[key]), "must be a boolean");
     }
-    expect("facts.awakeScope", AWAKE_SCOPES.includes(facts.awakeScope), `must be one of ${AWAKE_SCOPES.join(", ")}`);
+    expect("facts.awakeScope", awakeScopes.includes(facts.awakeScope), `must be one of ${awakeScopes.join(", ")}`);
     expect("facts.agentActiveCount", Number.isInteger(facts.agentActiveCount) && facts.agentActiveCount >= 0, "must be a non-negative integer");
     expect("facts.agentLabel", isString(facts.agentLabel), "must be a string");
     if (facts.displayDimmed !== undefined) expect("facts.displayDimmed", isBool(facts.displayDimmed), "must be a boolean");
@@ -66,34 +105,19 @@ export function validateSnapshot(snapshot, contracts = loadContracts()) {
     }
   }
 
-  if (!Array.isArray(snapshot.options)) fail("options", "must be an array");
-  else {
-    const seen = new Set();
-    snapshot.options.forEach((option, index) => {
-      const where = `options[${index}]`;
-      if (!isObject(option)) return fail(where, "must be an object");
-      expect(`${where}.id`, SIGNAL_MODES.includes(option.id), `must be one of ${SIGNAL_MODES.join(", ")}`);
-      expect(`${where}.label`, isString(option.label), "must be a string");
-      expect(`${where}.value`, isString(option.value), "must be a string");
-      expect(`${where}.lit`, isBool(option.lit), "must be a boolean");
-      seen.add(option.id);
-    });
-    for (const mode of SIGNAL_MODES) expect("options", seen.has(mode), `must include ${mode}`);
-  }
-
   const identity = snapshot.identity;
   if (!isObject(identity)) fail("identity", "must be an object");
   else {
     for (const key of ["displayName", "signalLayer", "bundleId"]) {
-      expect(`identity.${key}`, identity[key] === contracts.identity[key], `must equal identity.json ${key} (${contracts.identity[key]})`);
+      expect(`identity.${key}`, identity[key] === expectedIdentity[key], `must equal the contract ${key} (${expectedIdentity[key]})`);
     }
   }
 
   const workmode = snapshot.workmode;
   if (!isObject(workmode)) fail("workmode", "must be an object");
   else {
-    expect("workmode.mode", WORKMODES.includes(workmode.mode), `must be one of ${WORKMODES.join(", ")}`);
-    expect("workmode.awakeScope", AWAKE_SCOPES.includes(workmode.awakeScope), `must be one of ${AWAKE_SCOPES.join(", ")}`);
+    expect("workmode.mode", workmodes.includes(workmode.mode), `must be one of ${workmodes.join(", ")}`);
+    expect("workmode.awakeScope", awakeScopes.includes(workmode.awakeScope), `must be one of ${awakeScopes.join(", ")}`);
     for (const key of ["sleepDisabled", "pmsetSleepDisabled", "caffeinateRunning", "customCommand", "canControl"]) {
       expect(`workmode.${key}`, isBool(workmode[key]), "must be a boolean");
     }
@@ -111,11 +135,21 @@ export function validateSnapshot(snapshot, contracts = loadContracts()) {
     snapshot.parts.forEach((part, index) => {
       const where = `parts[${index}]`;
       if (!isObject(part)) return fail(where, "must be an object");
-      expect(`${where}.id`, contracts.partIds.includes(part.id), `must be one of ${contracts.partIds.join(", ")}`);
+      expect(`${where}.id`, partIds.includes(part.id), `must be one of ${partIds.join(", ")}`);
       expect(`${where}.status`, isString(part.status), "must be a string");
       expect(`${where}.detail`, isString(part.detail), "must be a string");
     });
   }
 
-  return { ok: errors.length === 0, errors };
+  return { ok: check.errors.length === 0, errors: check.errors };
+}
+
+// A lit bit that nobody has re-measured is the worst kind of wrong, so age decides. Missing or
+// unreadable measuredAtMs, an age over maxAgeMs, or a timestamp far in the future all mean stale:
+// show "unknown", never "lit".
+export function isStale(snapshot, { now = Date.now(), maxAgeMs = PULSE_CONTRACT.staleAfterMs } = {}) {
+  const measuredAtMs = snapshot?.measuredAtMs;
+  if (typeof measuredAtMs !== "number" || !Number.isFinite(measuredAtMs)) return true;
+  const age = now - measuredAtMs;
+  return age > maxAgeMs || age < -maxAgeMs;
 }

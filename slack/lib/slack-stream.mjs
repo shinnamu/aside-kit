@@ -1,7 +1,7 @@
 // slack-stream: dependency-free Slack streaming replies plus a small CLI.
 // Regular markdown replies use chat.startStream -> chat.appendStream -> chat.stopStream
 // with a chat.postMessage fallback. Structured streaming chunks are exposed for Feature Lab demos.
-// CLI: echo "message" | node lib/slack-stream.mjs <channel> [thread_ts]
+// CLI: echo "message" | node lib/slack-stream.mjs <channel> <thread_ts>   (thread only; exits 3 when halted)
 import { pathToFileURL } from "node:url";
 
 const API = "https://slack.com/api/";
@@ -115,6 +115,9 @@ async function postFallback(apiFn, token, channel, thread, text, blocks, log, se
 // Returns { ok, mode: "stream"|"postMessage"|"noop", ts?, partial? }.
 export async function streamReply({ token, channel, thread, chunks, blocks, recipient, sessionStatus, title = "", api: apiFn = api, log = () => {} }) {
   if (!token || !channel) throw new Error("streamReply: token and channel are required");
+  // Streaming is thread-only. A root post must go through the 450 character root rule, and a stream
+  // has no such rule, so a missing thread is refused instead of quietly becoming a root post.
+  if (!thread) throw Object.assign(new Error("streamReply: thread is required; streamed text may only reply inside a thread"), { code: "ERR_THREAD_REQUIRED" });
   if (sessionStatus && !AGENT_STATUSES.includes(sessionStatus)) throw new RangeError(`streamReply: sessionStatus must be one of ${AGENT_STATUSES.join(", ")}`);
   const session = { status: sessionStatus || undefined, title };
   const hasActions = (blocks || []).some((block) => block.type === "actions");
@@ -246,14 +249,22 @@ export async function* stdinChunks(input, interval = 400) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [, , channel, thread] = process.argv;
-  if (!channel) {
-    console.error("usage: echo text | node lib/slack-stream.mjs <channel> [thread_ts]");
+  if (!channel || !thread) {
+    console.error("usage: echo text | node lib/slack-stream.mjs <channel> <thread_ts>");
     process.exit(2);
   }
   const token = process.env.SLACK_BOT_TOKEN || "";
   if (!token) {
     console.error("error: SLACK_BOT_TOKEN is required");
     process.exit(2);
+  }
+  // A halted state dir means the owner pressed Stop: send nothing and say so (exit code 3).
+  const { resolveStateDir } = await import("./state-dir.mjs");
+  const { readHaltLatch } = await import("./gate.mjs");
+  const latch = readHaltLatch(resolveStateDir());
+  if (latch) {
+    console.error(`halted: ${latch.reason}${latch.at ? ` (${latch.at})` : ""}; nothing was sent. The owner must resume before this CLI can post.`);
+    process.exit(3);
   }
   const log = (event, detail = "") => console.error(`${event}${detail ? " " + detail : ""}`);
   try {

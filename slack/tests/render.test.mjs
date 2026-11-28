@@ -1,62 +1,81 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildUnbuttonBlocks, extractChoices, noteFor, renderChoiceButtons, renderMessageBlocks, renderUnbuttonedReply } from "../lib/render.mjs";
+import { composeMessage } from "../lib/output.mjs";
+import { escapeMrkdwn, noteFor, renderChoiceButtons, renderClosed, renderMessage, selectedNote } from "../lib/render.mjs";
 
-const card = "Ship it?\n\n1. Apply now\n2. Test in a copy first\nRecommendation: option 2: safer.";
+const card = () => composeMessage({ owner: "demo", task: "ship it", body: "Ship it?", choices: ["Apply now", "Test in a copy first"], recommended: 2, reason: "safer", closing: "Waiting on you." });
+const ASK = { id: "0123456789abcdef", expiresAt: 1 };
 
-test("extractChoices finds numbered lines above the recommendation, in both languages", () => {
-  const found = extractChoices(card);
-  assert.deepEqual(found.choices.map((choice) => choice.number), [1, 2]);
-  assert.equal(found.recommended, 2);
-  const korean = extractChoices("고르자\n\n1. 지금 하기\n2. 나중에 하기\n추천은 1번: 빠르다.");
-  assert.equal(korean.recommended, 1);
-  assert.equal(extractChoices("no choices here"), null);
-  assert.equal(extractChoices("2. late start\n3. other\nRecommendation: option 2"), null);
-  assert.throws(() => extractChoices("1. only one\nRecommendation: option 1"), /at least two/);
+test("renderMessage turns structured choices into buttons and carries the ask id in block_id", () => {
+  const message = card();
+  const plain = renderMessage(message);
+  assert.deepEqual(plain.blocks.map((block) => block.type), ["markdown", "actions"]);
+  assert.equal(plain.blocks[1].block_id, "choices");
+  assert.equal(plain.text, message.root);
+  assert.deepEqual(plain.replies, []);
+
+  const asked = renderMessage(message, { ask: ASK });
+  const actions = asked.blocks[1];
+  assert.equal(actions.block_id, "choices:0123456789abcdef");
+  assert.deepEqual(actions.elements.map((element) => element.action_id), ["choice_1", "choice_2"]);
+  assert.equal(actions.elements[1].style, "primary");
+  assert.equal(actions.elements[0].style, undefined);
+  assert.equal(actions.elements[0].value, "1. Apply now");
 });
 
-test("renderChoiceButtons builds an actions block with a primary recommendation", () => {
-  const { choices, recommended } = extractChoices(card);
-  const block = renderChoiceButtons(choices, recommended);
-  assert.equal(block.type, "actions");
-  assert.equal(block.block_id, "choices");
-  assert.deepEqual(block.elements.map((element) => element.action_id), ["choice_1", "choice_2"]);
-  assert.equal(block.elements[1].style, "primary");
-  assert.equal(block.elements[0].style, undefined);
-  const many = Array.from({ length: 7 }, (_, i) => ({ number: i + 1, label: `${i + 1}. ${"x".repeat(100)}` }));
-  const capped = renderChoiceButtons(many, 1);
-  assert.equal(capped.elements.length, 5);
-  assert.ok(capped.elements[0].text.text.length <= 75);
+test("renderMessage accepts only composed messages: raw strings and look-alike objects are TypeErrors", () => {
+  const message = card();
+  for (const bad of ["**demo / raw**\n\nbody\n\nAll set.", { text: "x", root: "x", choices: [], replies: [] }, { ...message }, structuredClone(message), null, undefined]) {
+    assert.throws(() => renderMessage(bad), TypeError);
+  }
+  assert.throws(() => renderMessage(message, { ask: { id: "../../nope" } }), TypeError);
+  assert.throws(() => renderMessage(message, { ask: "0123456789abcdef" }), TypeError);
+});
+
+test("renderMessage renders thread replies as their own markdown posts, and no buttons without choices", () => {
+  const message = composeMessage({ owner: "demo", task: "long report", body: "Short root.\n\n===THREAD===\n\nDetails.", closing: "All set." });
+  const rendered = renderMessage(message);
+  assert.deepEqual(rendered.blocks.map((block) => block.type), ["markdown"]);
+  assert.deepEqual(rendered.replies.map((reply) => reply.text), ["Details.\n\nAll set."]);
+  assert.equal(rendered.replies[0].blocks[0].type, "markdown");
+});
+
+test("renderChoiceButtons builds an actions block and truncates long labels", () => {
+  const many = Array.from({ length: 3 }, (_, i) => ({ number: i + 1, label: `${i + 1}. ${"x".repeat(100)}` }));
+  const block = renderChoiceButtons(many, 1);
+  assert.equal(block.elements.length, 3);
+  assert.ok(block.elements[0].text.text.length <= 75);
+  assert.equal(block.elements[0].style, "primary");
   assert.throws(() => renderChoiceButtons([many[0]]), /two choices/);
 });
 
-test("renderMessageBlocks returns markdown, buttons and an optional owner mention", () => {
-  const plain = renderMessageBlocks("hello");
-  assert.deepEqual(plain.map((block) => block.type), ["markdown"]);
-  const withButtons = renderMessageBlocks(card, { ownerId: "U1", mentionReason: "approval needed" });
-  assert.deepEqual(withButtons.map((block) => block.type), ["markdown", "actions", "context"]);
-  assert.equal(withButtons[2].block_id, "mention");
-  assert.match(withButtons[2].elements[0].text, /^<@U1> approval needed$/);
-  assert.throws(() => renderMessageBlocks(card, { mentionReason: "x" }), /ownerId/);
-  assert.throws(() => renderMessageBlocks("  "), /empty/);
+test("S4: renderClosed is the one closed-state renderer for composed messages and Slack blocks", () => {
+  const closed = renderClosed(card(), "Selected it");
+  assert.deepEqual(closed.map((block) => block.type), ["markdown", "context"]);
+  assert.equal(closed.some((block) => block.type === "actions"), false);
+
+  const fromSlack = renderClosed([
+    { type: "markdown", text: "body" },
+    { type: "actions", block_id: "choices:0123456789abcdef", elements: [] },
+    { type: "context", block_id: "mention", elements: [] },
+  ], "note");
+  assert.deepEqual(fromSlack.map((block) => block.type), ["markdown", "context"]);
+  assert.equal(fromSlack.some((block) => block.block_id === "mention"), false);
+  assert.throws(() => renderClosed("a string", "note"), TypeError);
+  assert.throws(() => renderClosed({ blocks: [] }, "note"), TypeError);
 });
 
-test("renderUnbuttonedReply consumes buttons exactly once", () => {
-  const message = { text: card, blocks: renderMessageBlocks(card, { ownerId: "U1", mentionReason: "approval needed" }) };
-  const first = renderUnbuttonedReply(message, "2, test first", { now: new Date(2026, 0, 2, 3, 4) });
-  assert.equal(first.consumed, true);
-  assert.equal(first.blocks.some((block) => block.type === "actions"), false);
-  assert.equal(first.blocks.some((block) => block.block_id === "mention"), false);
-  assert.match(first.note, /Replied in text "2, test first" at 03:04/);
-  assert.equal(first.blocks.at(-1).elements[0].text, first.note);
-
-  const second = renderUnbuttonedReply({ ...message, blocks: first.blocks }, "again");
-  assert.equal(second.consumed, false);
-  assert.deepEqual(second.blocks, first.blocks);
-  assert.equal(renderUnbuttonedReply(undefined).consumed, false);
+test("B6 nit 2: renderClosed escapes & < > in the note so mrkdwn cannot be injected", () => {
+  const closed = renderClosed([{ type: "markdown", text: "body" }], 'Selected "<!channel> & <https://evil.example|click>"');
+  assert.equal(closed.at(-1).elements[0].text, 'Selected "&lt;!channel&gt; &amp; &lt;https://evil.example|click&gt;"');
+  assert.equal(escapeMrkdwn("a&b<c>d"), "a&amp;b&lt;c&gt;d");
+  assert.equal(escapeMrkdwn(undefined), "");
 });
 
-test("noteFor and buildUnbuttonBlocks keep their original contract", () => {
-  assert.equal(noteFor("", new Date(2026, 0, 2, 3, 4)), "Replied in text at 03:04");
-  assert.equal(buildUnbuttonBlocks({ text: "body", blocks: [{ type: "actions" }] }, "note")[0].text, "body");
+test("closed notes carry the 12 character trace anchor when given one", () => {
+  const when = new Date(2026, 0, 2, 3, 4);
+  assert.equal(noteFor("", when), "Replied in text at 03:04");
+  assert.equal(noteFor("do it", when, "3fa9c1d2e4b7"), 'Replied in text "do it" at 03:04 · trace 3fa9c1d2e4b7');
+  assert.equal(selectedNote("1. Apply", when, "3fa9c1d2e4b7"), 'Selected "1. Apply" at 03:04 · trace 3fa9c1d2e4b7');
+  assert.equal(selectedNote("1. Apply", when), 'Selected "1. Apply" at 03:04');
 });

@@ -33,10 +33,12 @@ npm run test:slack
 - `lib/slack-buttons.mjs`: long-running Socket Mode receiver. Routes buttons, DMs, slash commands, and modal submissions to a command hook or Feature Lab.
 - `lib/slack-unbutton.mjs`: removes a button block when the user replies in text instead.
 - `lib/slack-stream.mjs`: Slack streaming replies and structured stream chunk helpers.
-- `index.mjs`: curated umbrella export of the public primitives.
-- `lib/output.mjs`: pure output rules: `**owner / task**` header, 450 character root budget, `===THREAD===` splitting.
-- `lib/render.mjs`: pure Block Kit primitives for choice buttons and single-use button removal.
-- `lib/gate.mjs`: multiagent safety primitives: response URL allowlist, hash-chained trace, kill switch.
+- `output.mjs`, `render.mjs`, `gate.mjs`, `stream.mjs`: thin files for the public subpaths. They list names one by one and point at `lib/` (no `export *`).
+- `lib/output.mjs`: pure output rules. `composeMessage` stamps the `**owner / task**` header and enforces the 450 character root budget and `===THREAD===` splitting.
+- `lib/render.mjs`: pure primitives that turn a structured message into Block Kit: buttons and the closed state.
+- `lib/gate.mjs`: the one door for multiple agents (`createGate`): owner check, halt latch, single-use claim, a hash-chained trace with a lock and an anchor, and the response URL allowlist.
+- `lib/asks.mjs`: single-use ask records (`posts/<id>.json`) and the atomic claim.
+- `contracts/output-cases.json`: shared output-rule cases that Node and Python must treat identically.
 - `lib/owner-check.mjs`: single owner-check implementation.
 - `lib/state-dir.mjs`: JavaScript state-directory contract, matching the Python implementation.
 - `lab/`: experimental Feature Lab registry and three plugins.
@@ -83,9 +85,9 @@ printf '1. Do it now\n2. Do it later\nRecommendation: option 2: safer.\n' \
 
 A line containing `===THREAD===` splits the body into a root post and thread replies. At most five replies are supported.
 
-A root post is limited to 450 visible characters (`SLACK_POST_MAX_ROOT`, default 450; markdown link targets do not count). Over the limit, `slack-post.sh` exits with code 2 and tells you to split with `===THREAD===`. `--dry-run` runs the same check, and `SLACK_POST_ALLOW_LONG=1` skips it for one run.
+A root post is limited to 450 visible characters (only the CLI can change it, through `SLACK_POST_MAX_ROOT`; the default is 450 and markdown link targets do not count; the library reads no environment variable). Over the limit, `slack-post.sh` exits with code 2 and tells you to split with `===THREAD===`. `--dry-run` runs the same check, and `SLACK_POST_ALLOW_LONG=1` skips it for one run.
 
-Start a root post with the line `**owner / task**` followed by a blank line, and end it with `All set.`, `Handed off.` or `Waiting on <target>.` as described in `prompt/slack-output-rules.md`. When `REQUIRE_HEADER=1`, root posts must start with the `**owner / task**` header (the older `owner/desk kind YYYY-MM-DD` shape is still accepted). The default is no header check.
+Start a root post with the line `**owner / task**` followed by a blank line, and end it with `All set.`, `Handed off.` or `Waiting on <target>.` as described in `prompt/slack-output-rules.md`. When `REQUIRE_HEADER=1`, root posts must start with the `**owner / task**` header, and when `REQUIRE_CLOSING=1` they must end with a closing line. The CLI default for both is no check; the library defaults (`composeMessage`, `validateOutput`) require both. Since v1.1 Node and Python share one rule set, so the older `owner/desk kind YYYY-MM-DD` header shape is no longer accepted. Choices are at most 5, numbered from 1, and backticks inside bold or choices smashed onto one line are errors. While `halted.json` exists (after the Stop button), `post` and `edit` send nothing and exit with code 3.
 
 Setting `MENTION='manual approval needed'` mentions the `SLACK_OWNER_ID` user. If `SLACK_OWNER_ID` is missing, mention posts fail so missing notifications are easier to notice.
 
@@ -123,6 +125,8 @@ If the command hook is missing or fails, the event is appended to `queue.jsonl` 
 printf 'streaming body' | node lib/slack-stream.mjs D0123456789 1712345678.000100
 ```
 
+Streaming is thread-only. Without a `<thread_ts>` the CLI exits with code 2 and `streamReply` stops with `ERR_THREAD_REQUIRED`, because a root post must go through the 450 character rule. While `halted.json` exists the CLI exits with code 3.
+
 Messages that need actions buttons safely fall back to `chat.postMessage` instead of streaming. When imported as a module, `streamReply` and `streamStructuredChunks` are available directly.
 
 Read-only Web API methods (`conversations.replies`, `conversations.history`, `conversations.info`, `users.info`, `auth.test`) are sent as HTTP GET with query parameters. In a DM thread the CLI ends the stream with the `active` agent session status, and `SLACK_SESSION_TITLE` renames the session. `SLACK_OWNER_ID` is used as the stream recipient in a DM.
@@ -133,34 +137,81 @@ Read-only Web API methods (`conversations.replies`, `conversations.history`, `co
 printf 'original body' | node lib/slack-unbutton.mjs C0123456789 1712345678.000100 'replied in text'
 ```
 
-If stdin does not provide the original body, the tool looks for the cached body in the state directory. If no cache exists, it tries `conversations.history`.
+If stdin does not provide the original body, the tool looks for the body in the saved ask record (`posts/<id>.json`) in the state directory. If there is none, it tries `conversations.history`. This CLI also claims the open ask first (moving it to `posts/done/`) before it edits the screen.
 
-The receiver also does this by itself: when you type a reply in the thread of a post that still has buttons, `autoUnbuttonOnReply` removes the stale buttons once, leaves a note such as `Replied in text "..." at 13:55`, and moves the saved post to `posts/done/`.
+The receiver also does this by itself: when you type a reply in the thread of a post that still has buttons, `autoUnbuttonOnReply` first claims the open asks of that thread, traces it, removes the stale buttons, and leaves a note such as `Replied in text "..." at 13:55 · trace 3fa9c1d2e4b7`. The scope is DM (see "Single-use consent and its scope" below).
 
 ## Public primitives
 
-Outside code should import the curated subpaths, not the files behind them. `examples/minimal-bot.mjs` in the repository root exercises them offline.
+Outside code imports the curated subpaths, not the files behind them. `examples/minimal-bot.mjs` in the repository root runs these primitives offline. The full map of 17 names is in the root README.
+
+| Subpath | File | Names |
+|---|---|---|
+| `aside-kit/slack/output` | `output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `OUTPUT_LIMITS` |
+| `aside-kit/slack/render` | `render.mjs` | `renderMessage`, `renderClosed` |
+| `aside-kit/slack/gate` | `gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
+| `aside-kit/slack/stream` | `stream.mjs` | `streamReply`, `setAgentStatus` |
 
 ```js
-import { validateOutput, splitThread } from "aside-kit/slack/output";
-import { renderMessageBlocks, renderUnbuttonedReply } from "aside-kit/slack/render";
-import { GET_METHODS, setAgentStatus, streamReply } from "aside-kit/slack/stream";
-import { createKillSwitch, createTraceSink, verifyTrace } from "aside-kit/slack/gate";
+import { composeMessage } from "aside-kit/slack/output";
+import { renderMessage, renderClosed } from "aside-kit/slack/render";
+import { createGate, verifyTrace } from "aside-kit/slack/gate";
+import { streamReply, setAgentStatus } from "aside-kit/slack/stream";
 ```
 
-- `output`: `parseHeader`, `formatHeader`, `parseClosing`, `validateOutput`, `splitThread`. `validateOutput` returns `{ ok, errors, warnings, length, max }`. The root budget is 450 visible characters (`SLACK_POST_MAX_ROOT` or `{ maxRoot }`), link targets do not count, `---` rules and dashes are errors, and an over-budget root points to `===THREAD===`. `splitThread` splits on `===THREAD===` and, with `{ autoSplit: true }`, cuts an over-budget root at paragraph boundaries.
-- `render`: `extractChoices` finds numbered lines above a `Recommendation: option N:` line. `renderChoiceButtons` and `renderMessageBlocks` build Block Kit. `renderUnbuttonedReply` strips the buttons once when a person answers in text; a second call changes nothing.
-- `stream`: `GET_METHODS` are `conversations.replies`, `conversations.history`, `conversations.info`, `users.info` and `auth.test`; `api()` sends them as HTTP GET with query parameters. `setAgentStatus` sets `processing`, `active`, `suspended` or `closed`, renames the session when `title` is given, and falls back to `assistant.threads.setStatus` when the session API is rejected. `streamReply({ sessionStatus: "active", title })` ends a stream in the active state.
-- `gate`: fail-closed owner checks, the `isValidResponseUrl` allowlist (`https://hooks.slack.com`), `boundUntrusted`, the hash-chained trace (`createTraceSink`, `verifyTrace`) and `createKillSwitch`. See the root README for the full list.
-- `receiver`: the Socket Mode receiver. It no longer adds an `eyes` reaction. Set `SLACK_AGENT_SESSIONS=1` to show progress through the agent session status instead of the assistant thread status.
+### What is intentionally NOT exported (and why)
+
+| Not exported | Why |
+|---|---|
+| Raw `api()`, `GET_METHODS` | They would be a way around the editorial rules. The one public path to Slack is `composeMessage` then `renderMessage`. |
+| Reusable buttons | Consent is single-use. A spent ask is refused as `replayed`. |
+| `ALLOW_ANY_USER` | The library never reads the environment. Environment variables belong to the CLI and receiver boundary, for experiments only. |
+| State directory paths | The reference implementation's business. You pass `createGate({ stateDir })` as an argument. |
+| `MiniWebSocket` and the receiver | 44 names with no entry point. `startReceiver` can open them when it exists. |
+| `autoSplit`, `rootMax` | Past 450 characters a person splits with `===THREAD===`. Cutting for you, or a limit the environment can loosen, contradicts the guide. |
+
+### output and render: the editorial rules are invariants
+
+- `composeMessage({ owner, task, body, choices, recommended, reason, closing, thread })` validates and splits in one step and returns a frozen result, or throws an error whose `.code` looks like `ERR_OUTPUT_<RULE>`. The `**owner / task**` header is stamped from the arguments, and a body that starts with a header-shaped line is rejected (model-written text cannot sign as another agent). The rules: a 450 character root (a constant the environment cannot loosen), no `---`, dashes or `#` headings, 2 to 5 choices numbered from 1 for you, no backticks inside bold and no choices smashed onto one line, and a required header and closing line (`All set.`, `Handed off.`, `Waiting on <target>.`). To drop the header or the closing you must say so by name: `requireHeader: false`, `requireClosing: false`. The one way to say more is `===THREAD===` (at most 5 replies); nothing cuts a long message for you.
+- `validateOutput(text, options)` checks raw text (the CLI path). It is strict by default (header and closing required) and returns `{ ok, errors, warnings, length, max }`. The Python `slack_cli.py post --dry-run` uses the same rules, and a test checks that both implementations treat every case in `slack/contracts/output-cases.json` identically.
+- `renderMessage(message, { ask })` accepts only what `composeMessage` returned. A raw string or a look-alike object is a `TypeError`. The buttons' `block_id` is `choices:<ask id>`, so a click says which ask it answers.
+- `renderClosed(messageOrBlocks, note)` is the single closed-state renderer. `&`, `<` and `>` in `note` are escaped, so `<!channel>` and similar mrkdwn cannot be injected.
+- `streamReply` is thread-only. Without a `thread` it stops with `ERR_THREAD_REQUIRED`, because streaming must not be a way around the 450 character rule. `setAgentStatus` sets `processing`, `active`, `suspended` and `closed`, renames the session when given a `title`, and falls back to `assistant.threads.setStatus` when the session API is rejected.
+
+### gate
+
+`createGate({ ownerId, stateDir, onHalt })` joins owner, halted, single-use claim and expiry, and trace in that order behind one door. It reads no environment variable.
+
+- `gate.ask(message, { channel, thread })` registers one ask (`{ id, expiresAt }`), 24 hours by default. After the post exists, `gate.bind(ask, { channel, ts, thread })` tells the gate where it lives so a typed reply can find it.
+- `gate.admit(payload)` judges a `block_actions` click and returns `{ ok: true, askId, traceHead }` or `{ ok: false, reason }`, where `reason` is `not_owner`, `halted`, `replayed`, `expired` or `unknown` (no open record). If the trace cannot be written it refuses with `trace_failed` rather than admit an action unrecorded.
+- Also `gate.halt(reason, meta)`, `gate.signal`, `gate.isHalted()`, `gate.verify({ anchor })` and `gate.traceHead()`.
+
+### Single-use consent and its scope
+
+On a click the receiver goes **claim, trace, dispatch, screen update**. The claim is a `renameSync` of `posts/<ask id>.json` into `posts/done/`. The rename is atomic, so when a click and a typed reply race, only one gets through; the second fails with `ENOENT` and is refused as `replayed`. A click with no open record is refused and traced. The record holds `thread_ts` and `expiresAt` (24 hours by default), so an approval button from last week is refused as `expired`, and when a button post was itself a thread reply, a typed reply in the same thread still finds the open ask. The Python `slack_cli.py` writes the same record when it posts (`block_id` is `choices:<id>`). An edit (`slack-edit.sh`) marks the message's earlier asks as spent and registers the new one.
+
+The scope is DM. The bundled manifest subscribes to `message.im` only, so closing buttons on a typed reply happens in DMs only. To close a channel post's buttons on a typed reply you would add the `message.channels` subscription yourself (the manifest stays minimal and honest). A click is single-use in channels too. Button posts made before this version have no record, so a click on them is refused as `unknown`.
 
 ### Stop button
 
-The receiver listens for the `agent_session_stopped` event. It halts a kill switch, aborts any running `ON_ACTION_CMD` hook through its `AbortSignal`, and refuses every later button or DM action until the receiver restarts. Subscribe your Slack app to that event in its settings; the bundled manifests do not subscribe to it by default. If an actor is present on the event, it must be the owner.
+The receiver listens for `agent_session_stopped`, and both manifests subscribe to it by default. When it arrives, `gate.halt` does the following. If the event has an actor, it must be the owner.
 
-### Trace files
+1. It writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously. The receiver starts halted after a restart and says so in its log.
+2. It aborts the running hook through the `AbortSignal`. An aborted hook is not queued for retry; it ends as `route: "halted"`.
+3. It runs the optional `ON_HALT_CMD`. It uses the same placeholders as `ON_ACTION_CMD` (`{kind}` is `halt`, `{channel}`, `{thread}`, `{label}` is the reason), receives the same stdin JSON, and runs with `SLACK_APP_TOKEN` stripped from its environment. If `ON_ACTION_CMD` is a courier that hands the work over and exits, this hook is what tells the real agent to stop.
+4. It traces `halt`. Halting comes first and tracing last, so a trace failure cannot keep the halt from happening.
 
-`createTraceSink({ filePath })` appends one JSON line per entry with `seq`, `at`, `event`, `data`, `prevHash` and `hash`. Token-like strings are scrubbed before hashing. `verifyTrace(lines)` returns `{ ok, brokenAt }`. To also catch removal of the newest entries, keep `sink.head()` somewhere else and pass it as `{ anchor }`.
+While halted, `onBlockActions`, `onDirectMessage`, `onSlashCommand` and `onViewSubmission` check the halt at the very top and answer only with a one-line `Halted.` and the `suspended` status, before any status call, `conversations.replies` or Lab plugin. `post` and `edit` in `scripts/slack_cli.py` and the `lib/slack-stream.mjs` CLI (the paths an agent uses to post) end with a `halted` message and exit code 3 when `halted.json` exists (`--dry-run` sends nothing, so it is not blocked).
+
+Resuming is the owner's explicit act: `node lib/slack-buttons.mjs resume` deletes `halted.json` and writes a `resume` entry to the trace, and then the receiver must be restarted. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent. The Stop event arrives over the Slack socket, so it cannot reach you during a reconnect wait (up to 60 seconds).
+
+Hook child processes do not inherit `SLACK_APP_TOKEN` (or `TRACE_KEY`, `SLACK_TRACE_KEY`). `SLACK_BOT_TOKEN` stays because hooks use it to post replies.
+
+### Trace file
+
+`<stateDir>/trace.jsonl` is a SHA-256 hash-chained JSONL written by the receiver and by `createGate`. An entry has exactly `seq`, `at`, `event`, `data`, `prevHash` and `hash`; any other field makes `verifyTrace` reject it as `unknown_field`. Events are `action.accepted`, `action.rejected` (`not_owner`, `replayed`, `halted`, `expired`), `ask.closed`, `halt`, `resume` and `hook.result` (a `sha256` instead of the body). Every append takes a lock file and re-reads the last line from disk, so the receiver and another process can write one file without forking the chain. If a crash left only the last line torn, the fragment moves to `trace.torn-<time>`, a `trace.recovered` entry is written and writing continues. A break anywhere else is a real tamper signal and stops with `ERR_TRACE_BROKEN`. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are scrubbed before hashing.
+
+What the chain proves is in-place edits, removals and reordering. **Truncating the tail or rewriting the whole file cannot be caught by local hashes alone**, because whoever can write the file can recompute every hash from the start. Catching that takes an anchor kept outside the file. When the receiver closes a button it stamps the first 12 hex characters of the head hash into Slack's context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). `gate.verify({ anchor: "3fa9c1d2e4b7" })` or `verifyTrace(lines, { anchor })` checks that the entry is still in the chain. Under the same user's permissions, a local trace alone cannot be made tamper-proof.
 
 ## State directory
 

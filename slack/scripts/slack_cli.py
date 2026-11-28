@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -23,9 +24,11 @@ Environment:
   SLACK_OWNER_ID        required only when MENTION is set
   MENTION               mention reason for a root post
   REQUIRE_HEADER=1      require the line-1 **owner / task** header on root posts
+  REQUIRE_CLOSING=1     require a lone closing line: All set. | Handed off. | Waiting on <target>.
   SLACK_POST_MAX_ROOT   root post limit in visible characters (default 450)
   SLACK_POST_ALLOW_LONG=1  skip the root limit for one run
   ON_POST_CMD           optional hook receiving JSON on stdin after a successful post
+  (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
   SLACK_SAVE_TODO_CMD   optional hook for successful root posts with MENTION
 """
 
@@ -35,7 +38,9 @@ Environment:
   SLACK_BOT_TOKEN       required unless --dry-run
   SLACK_OWNER_ID        required only when MENTION is set
   MENTION               mention reason
-  REQUIRE_HEADER=1      validate the optional owner/desk root header shape
+  REQUIRE_HEADER=1      require the line-1 **owner / task** header
+  REQUIRE_CLOSING=1     require a lone closing line: All set. | Handed off. | Waiting on <target>.
+  (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
   ON_EDIT_CMD           optional hook receiving JSON on stdin after a successful edit
 """
 
@@ -50,6 +55,9 @@ RECOMMENDATION_PATTERNS = [
 ]
 THREAD_SPLIT_RE = re.compile(r"(?m)^\s*===THREAD===\s*$")
 DEFAULT_ROOT_MAX = 450
+MAX_CHOICES = 5
+MAX_REPLIES = 5
+ASK_TTL_MS = 24 * 60 * 60 * 1000
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SESSION_HEADER_RE = re.compile(r"^\*\*[a-z][a-z0-9_.-]*(?:/[a-z0-9_.-]+)?\s+/\s+[^*\n]{2,40}\*\*$")
 
@@ -106,8 +114,10 @@ def buttons(text, tool):
         return None
     if len(found) < 2:
         fail(tool, "button choices need at least two numbered lines; put each choice on its own line")
+    if len(found) > MAX_CHOICES:
+        fail(tool, f"button choices allow at most {MAX_CHOICES} numbered lines (found {len(found)})")
     elements = []
-    for number, label in found[:5]:
+    for number, label in found:
         button = {
             "type": "button",
             "action_id": f"choice_{number}",
@@ -175,10 +185,27 @@ def check_header(text, tool):
     nonempty = [line.strip() for line in text.split("\n") if line.strip()]
     if nonempty and SESSION_HEADER_RE.match(nonempty[0]):
         return
-    if len(nonempty) < 2 or not nonempty[1].startswith("**"):
-        fail(tool, "when REQUIRE_HEADER=1, the second non-empty line of a root post must be a bold one-line conclusion")
-    if not re.match(r"^\S+/\S+\s+\S.*\s\d{4}-\d{2}-\d{2}$", nonempty[0]):
-        fail(tool, "when REQUIRE_HEADER=1, the first line must be **owner / task** (or the legacy owner/desk kind YYYY-MM-DD)")
+    fail(tool, "first line must be **owner / task** (REQUIRE_HEADER=1)")
+
+
+CLOSING_WAITING_RE = re.compile(r"^Waiting on(?: (.+?))?\.$")
+
+
+def has_closing(text):
+    """A lone last line after a blank line: All set. | Handed off. | Waiting on <target>."""
+    lines = text.rstrip().split("\n")
+    last = len(lines) - 1
+    if last < 0:
+        return False
+    if last > 0 and lines[last - 1].strip() != "":
+        return False
+    line = lines[last].strip()
+    return line in ("All set.", "Handed off.") or bool(CLOSING_WAITING_RE.match(line))
+
+
+def check_closing(text, tool):
+    if os.environ.get("REQUIRE_CLOSING") == "1" and not has_closing(text):
+        fail(tool, "end with a lone line: All set. | Handed off. | Waiting on <target>. (REQUIRE_CLOSING=1)")
 
 
 def build_payload(channel, thread, raw, is_root, tool, enforce_root_limit=False):
@@ -232,6 +259,35 @@ def ensure_state_dir(path=None):
     return target
 
 
+def halt_reason():
+    """Return the reason when the Stop button left a halt latch in the state dir, else None."""
+    latch = state_dir() / "halted.json"
+    if not latch.exists():
+        return None
+    try:
+        data = json.loads(latch.read_text(encoding="utf-8"))
+        return str(data.get("reason") or "halted") if isinstance(data, dict) else "halted"
+    except Exception:
+        return "unreadable halt latch"
+
+
+def exit_if_halted(tool):
+    reason = halt_reason()
+    if reason is not None:
+        sys.stderr.write(f"{tool}: halted: {reason}; nothing was sent. The owner must resume (node slack/lib/slack-buttons.mjs resume) first.\n")
+        sys.exit(3)
+
+
+def tag_ask(payload):
+    """Give the buttons of a payload a fresh ask id (block_id choices:<id>); return the id or None."""
+    for block in payload.get("blocks", []):
+        if block.get("type") == "actions":
+            ask_id = secrets.token_hex(8)
+            block["block_id"] = f"choices:{ask_id}"
+            return ask_id
+    return None
+
+
 def request_json(method, token, payload):
     request = urllib.request.Request(
         f"https://slack.com/api/{method}",
@@ -268,13 +324,41 @@ def run_hook(command, detail):
         pass
 
 
-def save_post_cache(channel, ts, text):
+def save_ask(ask_id, channel, ts, thread_ts, text):
+    """Register the single-use ask record for a posted message: posts/<askId>.json, written atomically."""
     try:
         posts = ensure_state_dir() / "posts"
         posts.mkdir(parents=True, exist_ok=True)
-        (posts / f"{channel}_{ts}.md").write_text(text, encoding="utf-8")
+        now_ms = int(time.time() * 1000)
+        record = {"v": 1, "id": ask_id, "channel": channel, "ts": ts, "thread_ts": thread_ts or ts,
+                  "createdAt": now_ms, "expiresAt": now_ms + ASK_TTL_MS, "text": text}
+        target = posts / f"{ask_id}.json"
+        temp = posts / f"{ask_id}.json.{os.getpid()}.tmp"
+        temp.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(temp, 0o600)
+        os.replace(temp, target)
     except Exception:
         pass
+
+
+def supersede_asks(channel, ts):
+    """An edit replaces the buttons of a message, so its older open asks are spent. Returns their thread_ts."""
+    previous = ""
+    try:
+        posts = state_dir() / "posts"
+        done = posts / "done"
+        for path in posts.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if record.get("channel") == channel and record.get("ts") == ts:
+                done.mkdir(parents=True, exist_ok=True)
+                os.replace(path, done / path.name)
+                previous = record.get("thread_ts") or previous
+    except Exception:
+        pass
+    return previous
 
 
 def post_command(argv):
@@ -288,21 +372,30 @@ def post_command(argv):
         parts = [part.strip() for part in THREAD_SPLIT_RE.split(raw_body) if part.strip()]
         if not parts:
             fail(tool, "message body is empty")
-        if len(parts) - 1 > 5:
-            fail(tool, "a thread post can contain at most five replies")
+        if len(parts) - 1 > MAX_REPLIES:
+            fail(tool, f"a thread post can contain at most {MAX_REPLIES} replies")
         root_payload, root_text = build_payload(channel, "", parts[0], True, tool, enforce_root_limit=True)
-        replies = [build_payload(channel, "__ROOT_TS__", part, False, tool)[0] for part in parts[1:]]
+        built = [build_payload(channel, "__ROOT_TS__", part, False, tool) for part in parts[1:]]
+        replies = [payload for payload, _ in built]
+        reply_texts = [text for _, text in built]
+        last_text = reply_texts[-1] if reply_texts else root_text
     else:
         root_payload, root_text = build_payload(channel, thread, raw_body, not thread, tool, enforce_root_limit=not thread)
         replies = []
+        reply_texts = []
+        last_text = root_text
+    check_closing(last_text, tool)
     root_payload["unfurl_links"] = False
     root_payload["unfurl_media"] = False
+    root_ask = tag_ask(root_payload)
+    reply_asks = [tag_ask(reply) for reply in replies]
 
     document = {"root": root_payload, "root_body": root_text, "replies": replies}
     if dry_run:
         print(json.dumps(document, ensure_ascii=False))
         return 0
 
+    exit_if_halted(tool)
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     if not token:
         fail(tool, "SLACK_BOT_TOKEN is required")
@@ -316,10 +409,12 @@ def post_command(argv):
             if not reply_response.get("ok"):
                 reply_failed = True
                 sys.stderr.write(f"slack-post: thread reply {index} failed: {json.dumps(reply_response, ensure_ascii=False)}\n")
+            elif reply_asks[index - 1] and reply_response.get("channel") and reply_response.get("ts"):
+                save_ask(reply_asks[index - 1], reply_response["channel"], reply_response["ts"], root_response["ts"], reply_texts[index - 1])
 
     if root_response.get("ok") and root_response.get("channel") and root_response.get("ts"):
-        if any(block.get("type") == "actions" for block in root_payload.get("blocks", [])):
-            save_post_cache(root_response["channel"], root_response["ts"], root_text)
+        if root_ask:
+            save_ask(root_ask, root_response["channel"], root_response["ts"], thread, root_text)
         hook_detail = {"kind": "post", "payload": root_payload, "root_body": root_text, "response": root_response, "mention": bool(os.environ.get("MENTION", "").strip())}
         if hook_detail["mention"]:
             hook_detail["todo"] = {"item_id": root_response["channel"], "item_type": "message", "ts": root_response["ts"], "todo_state": "to_do", "date_due": int(time.time())}
@@ -340,19 +435,23 @@ def edit_command(argv):
     raw_body = sys.stdin.read()
     payload, text = build_payload(channel, "", raw_body, True, tool)
     payload["ts"] = ts
+    check_closing(text, tool)
+    ask = tag_ask(payload)
 
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False))
         return 0
 
+    exit_if_halted(tool)
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     if not token:
         fail(tool, "SLACK_BOT_TOKEN is required")
     response = request_json("chat.update", token, payload)
 
     if response.get("ok"):
-        if any(block.get("type") == "actions" for block in payload.get("blocks", [])):
-            save_post_cache(channel, ts, text)
+        previous_thread = supersede_asks(channel, ts)
+        if ask:
+            save_ask(ask, channel, ts, previous_thread, text)
         run_hook(os.environ.get("ON_EDIT_CMD", ""), {"kind": "edit", "payload": payload, "response": response, "mention": bool(os.environ.get("MENTION", "").strip())})
 
     print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))

@@ -115,16 +115,26 @@ node native-host/aside-pulse-host.mjs workmode sleep
 
 ## 다른 UI를 위한 1비트 계약
 
-신호는 정확히 1비트입니다. `lit`은 불리언이고, 각 모드(`aside_awake`, `agent_working`)에는 켜짐 또는 꺼짐 옵션이 하나씩 있습니다. 트레이 아이콘, 상태 표시줄, 웹 페이지도 Chrome 확장을 복사하지 않고 같은 신호를 보여 줄 수 있습니다. 읽는 쪽이 계약을 지키는지 확인해 보세요.
+신호는 정확히 1비트입니다. `lit`은 불리언이고, 각 모드(`aside_awake`, `agent_working`)에는 켜짐 또는 꺼짐 옵션이 하나씩 있습니다. 트레이 아이콘, 상태 표시줄, 웹 페이지, Chrome 확장, 워커도 같은 신호를 보여 줄 수 있습니다. `pulse/lib/contract.mjs`에는 Node 내장 모듈 import가 하나도 없고 값은 얼린 상수 `PULSE_CONTRACT`로 들어 있어서 브라우저에서 바로 불러올 수 있습니다.
 
 ```js
-import { loadContracts, validateSnapshot } from "aside-kit/pulse/contract";
+import { validateSignal, validateSnapshot, isStale } from "aside-kit/pulse/contract";
 
 const snapshot = await (await fetch("http://127.0.0.1:24719/v1/snapshot", { headers: { authorization: `Bearer ${token}` } })).json();
-const { ok, errors } = validateSnapshot(snapshot, loadContracts());
+const { ok, errors } = validateSnapshot(snapshot);
+const showLit = snapshot.lit && !isStale(snapshot);   // 낡았으면 모름이지 켜짐이 아닙니다
 ```
 
-`validateSnapshot`은 `GET /v1/snapshot` 본문을 `contracts/schema.md`, `contracts/parts.json`, `contracts/identity.json`과 대조합니다. `{ ok, errors: [{ path, message }] }`를 돌려주며 잘못된 snapshot에도 예외를 던지지 않습니다. `loadContracts()`는 두 JSON 파일을 읽습니다. `schema.md`의 예시 snapshot이 그대로 테스트 케이스라서 문서와 검증기가 조용히 어긋날 수 없습니다.
+두 층으로 나뉩니다.
+
+- `validateSignal(signal)`은 핵심 필드(`ok`, `mode`, `lit`, `headline`, `measuredAt`, `options`, 선택 `measuredAtMs`)만 봅니다. 모르는 키는 허용하므로, macOS 사실(`pmset`, 번들 ID)을 지어내지 않고도 다른 구현이 계약을 말할 수 있습니다.
+- `validateSnapshot(snapshot)`은 `validateSignal`에 참조 데몬의 필드(`facts`, `identity`, `workmode`, `parts` 등)를 더해 `GET /v1/snapshot` 본문을 검사합니다. 여기서도 모르는 키는 허용합니다.
+
+둘 다 `{ ok, errors: [{ path, message }] }`를 돌려주며 잘못된 값에도 예외를 던지지 않습니다.
+
+`measuredAt`은 날짜 없는 `HH:MM`이라 어제의 "켜짐"과 방금 잰 "켜짐"을 구별하지 못합니다. 그래서 데몬은 스냅샷에 에포크 밀리초 `measuredAtMs`를 더했고(추가 필드라 기존 소비자는 깨지지 않습니다), `isStale(snapshot, { now, maxAgeMs })`(기본 120000ms)는 `measuredAtMs`가 없거나 오래됐거나 미래에 있으면 낡았다고 답합니다. 1비트에 "모름"을 더한 것이 정직한 계약입니다.
+
+`loadContracts`와 열거 상수는 공개하지 않습니다. 로컬 DB 경로, 포트, 상태 폴더는 참조 데몬의 사정이지 계약이 아닙니다. 테스트는 `PULSE_CONTRACT`가 `identity.json`, `parts.json`과 같은지, `schema.md`의 예시 snapshot이 검증을 통과하는지 확인하므로 문서와 코드가 조용히 어긋날 수 없습니다.
 
 ## 검증
 

@@ -115,16 +115,26 @@ Useful environment variables:
 
 ## The 1-bit contract for other UIs
 
-The signal is exactly one bit: `lit` is a boolean, and each mode (`aside_awake`, `agent_working`) has one lit or unlit option. A tray icon, a status bar or a web page can show the same signal without copying the Chrome extension. Check your reader against the contract:
+The signal is exactly one bit: `lit` is a boolean, and each mode (`aside_awake`, `agent_working`) has one lit or unlit option. A tray icon, a status bar, a web page, a Chrome extension or a worker can show the same signal. `pulse/lib/contract.mjs` has no Node built-in import at all and holds its values as the frozen constant `PULSE_CONTRACT`, so a browser can load it directly.
 
 ```js
-import { loadContracts, validateSnapshot } from "aside-kit/pulse/contract";
+import { validateSignal, validateSnapshot, isStale } from "aside-kit/pulse/contract";
 
 const snapshot = await (await fetch("http://127.0.0.1:24719/v1/snapshot", { headers: { authorization: `Bearer ${token}` } })).json();
-const { ok, errors } = validateSnapshot(snapshot, loadContracts());
+const { ok, errors } = validateSnapshot(snapshot);
+const showLit = snapshot.lit && !isStale(snapshot);   // stale means unknown, never lit
 ```
 
-`validateSnapshot` checks the `GET /v1/snapshot` body against `contracts/schema.md`, `contracts/parts.json` and `contracts/identity.json`. It returns `{ ok, errors: [{ path, message }] }` and never throws for a bad snapshot. `loadContracts()` reads the two JSON files. The example snapshot in `schema.md` is itself a test case, so the document and the validator cannot drift apart silently.
+There are two layers.
+
+- `validateSignal(signal)` checks only the core fields (`ok`, `mode`, `lit`, `headline`, `measuredAt`, `options`, and the optional `measuredAtMs`). Unknown keys are allowed, so another implementation can speak the contract without inventing macOS facts (`pmset`, a bundle ID).
+- `validateSnapshot(snapshot)` is `validateSignal` plus the reference daemon's fields (`facts`, `identity`, `workmode`, `parts` and so on) for a `GET /v1/snapshot` body. Unknown keys are allowed here too.
+
+Both return `{ ok, errors: [{ path, message }] }` and never throw for a bad value.
+
+`measuredAt` is a date-less `HH:MM`, so it cannot tell yesterday's "lit" from one measured just now. The daemon therefore adds `measuredAtMs`, epoch milliseconds (an additive field, so existing consumers keep working), and `isStale(snapshot, { now, maxAgeMs })` (default 120000 ms) answers stale when `measuredAtMs` is missing, old, or in the future. Adding "unknown" to the one bit is the honest contract.
+
+`loadContracts` and the enum constants are not exported. The local DB path, port and state directory are the reference daemon's business, not part of the contract. Tests check that `PULSE_CONTRACT` equals `identity.json` and `parts.json` and that the example snapshot in `schema.md` passes validation, so the documents and the code cannot drift apart silently.
 
 ## Verify
 

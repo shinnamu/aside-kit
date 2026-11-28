@@ -1,30 +1,51 @@
-// output: pure editorial primitives for Slack replies. No network, no filesystem, no state.
-// They encode the output rules in slack/prompt/slack-output-rules.md as executable checks:
-// a one-line `**owner / task**` header, a root budget (default 450 characters), no `---`
-// rules, and `===THREAD===` as the only way to say more.
+// output: the editorial rules for Slack replies as executable code. No network, no filesystem, no
+// state, and no environment reads: the limits below are constants and nothing in this file looks at
+// process.env (the CLI may override them for its own run; the library never does).
+//
+// The only way to build a message that render can send is composeMessage(): it stamps the
+// `**owner / task**` header from explicit arguments, enforces the 450 character root budget, forbids
+// `---` rules, allows `===THREAD===` as the one way to say more, and requires a closing signal.
+
+export const OUTPUT_LIMITS = Object.freeze({
+  MAX_ROOT_CHARS: 450,
+  MAX_REPLIES: 5,
+  MAX_CHOICES: 5,
+  MIN_CHOICES: 2,
+  TASK_MIN_CHARS: 2,
+  TASK_MAX_CHARS: 40,
+});
 
 export const THREAD_MARKER = "===THREAD===";
-export const DEFAULT_ROOT_MAX = 450;
-export const DEFAULT_REPLY_MAX = 3000;
-export const MAX_THREAD_REPLIES = 5;
 
 const MARKER_LINE = /^[ \t]*===THREAD===[ \t]*$/m;
 const MARKDOWN_LINK = /\[([^\]]*)\]\([^)]*\)/g;
 const HEADER_LINE = /^\*\*([a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?)\s+\/\s+([^*\n]{2,40})\*\*$/;
+const HEADER_SHAPED = /^\*\*[^*\n]+\s\/\s[^*\n]+\*\*$/;
 const OWNER_SHAPE = /^[a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?$/;
 const CODE_SPANS = /```[\s\S]*?```|`[^`]*`/g;
+const RECOMMENDATION_PATTERNS = [
+  /^\**추천은\s*(\d+)번/,
+  /^\**recommend(?:ed|ation)?\s*:?\s*(?:option\s*)?(\d+)\b\s*:?/i,
+];
 
 const toText = (value) => String(value ?? "").replace(/\r\n/g, "\n");
 const codePoints = (value) => [...value];
 
-// SLACK_POST_MAX_ROOT overrides the root budget. Anything that is not a positive integer is ignored.
-export function rootMax(env = process.env) {
-  const raw = Number.parseInt(String(env?.SLACK_POST_MAX_ROOT ?? "").trim(), 10);
-  return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_ROOT_MAX;
+// Deterministic errors: `.code` is ERR_OUTPUT_<RULE> and `.rule` is the lowercase rule name.
+function fail(rule, message, Type = Error) {
+  const error = new Type(message);
+  error.code = `ERR_OUTPUT_${rule.toUpperCase()}`;
+  error.rule = rule;
+  return error;
+}
+
+// Agents sometimes emit a literal backslash-n for a line break. Outside code it becomes a real newline.
+function unescapeLineBreaks(raw) {
+  return String(raw ?? "").replace(/(```[\s\S]*?```|`[^`]*`)|\\n/g, (match, code) => (code ? code : "\n")).trim();
 }
 
 // Characters a reader sees: markdown link targets are hidden, so only the link name counts.
-export function visibleLength(text) {
+function visibleLength(text) {
   return codePoints(toText(text).replace(MARKDOWN_LINK, "$1").trim()).length;
 }
 
@@ -37,7 +58,7 @@ export function parseHeader(text) {
   if (!match) return null;
   const owner = match[1];
   const task = match[2].replace(/\s+/g, " ").trim();
-  if (task.length < 2 || task.length > 40) return null;
+  if (task.length < OUTPUT_LIMITS.TASK_MIN_CHARS || task.length > OUTPUT_LIMITS.TASK_MAX_CHARS) return null;
   const rest = lines.slice(index + 1);
   const next = rest.find((line) => line.trim().length > 0);
   const blankAfter = next === undefined || rest[0].trim() === "";
@@ -49,7 +70,7 @@ export function formatHeader(owner, task) {
   const cleanOwner = String(owner ?? "").trim();
   const cleanTask = String(task ?? "").replace(/\s+/g, " ").trim();
   if (!OWNER_SHAPE.test(cleanOwner)) throw new TypeError("formatHeader: owner must be lowercase letters, digits, . _ - and at most one /");
-  if (cleanTask.length < 2 || cleanTask.length > 40 || cleanTask.includes("*")) {
+  if (cleanTask.length < OUTPUT_LIMITS.TASK_MIN_CHARS || cleanTask.length > OUTPUT_LIMITS.TASK_MAX_CHARS || cleanTask.includes("*")) {
     throw new TypeError("formatHeader: task must be 2 to 40 characters without asterisks");
   }
   return `**${cleanOwner} / ${cleanTask}**\n\n`;
@@ -69,112 +90,252 @@ export function parseClosing(text) {
   return waiting ? { kind: "waiting", target: waiting[1] || "" } : null;
 }
 
-function cutAt(text, max) {
-  const chars = codePoints(text);
-  if (chars.length <= max) return [text, ""];
-  const head = chars.slice(0, max).join("");
-  const space = Math.max(head.lastIndexOf("\n"), head.lastIndexOf(" "));
-  const at = space > head.length * 0.5 ? space : head.length;
-  return [head.slice(0, at).trim(), text.slice(at).trim()];
-}
-
-function chunkParagraphs(paragraphs, max) {
-  const chunks = [];
-  let current = "";
-  const flush = () => {
-    if (current) chunks.push(current);
-    current = "";
-  };
-  for (let paragraph of paragraphs) {
-    while (codePoints(paragraph).length > max) {
-      flush();
-      const [head, rest] = cutAt(paragraph, max);
-      chunks.push(head);
-      paragraph = rest;
-    }
-    if (!paragraph) continue;
-    const candidate = current ? `${current}\n\n${paragraph}` : paragraph;
-    if (codePoints(candidate).length <= max) current = candidate;
-    else {
-      flush();
-      current = paragraph;
-    }
+function recommendationNumber(line) {
+  for (const pattern of RECOMMENDATION_PATTERNS) {
+    const match = pattern.exec(line.trim());
+    if (match) return Number(match[1]);
   }
-  flush();
-  return chunks;
+  return null;
 }
 
-// Split a body into a root post and thread replies.
-//   - An `===THREAD===` line always splits (at most 5 replies).
-//   - With autoSplit, an over-budget root is cut at paragraph boundaries and the rest becomes replies.
-export function splitThread(text, { autoSplit = false, maxRoot = rootMax(), maxReplies = MAX_THREAD_REPLIES, replyMax = DEFAULT_REPLY_MAX } = {}) {
+// Find numbered choices directly above a `Recommendation: option N:` line.
+// Returns { choices: [{ number, label }], recommended } or null when the text has no choice card.
+// Throws a coded RangeError for a card with fewer than two or more than five choices.
+export function extractChoices(text) {
+  const lines = String(text ?? "").split("\n");
+  const at = lines.findIndex((line) => recommendationNumber(line) !== null);
+  if (at === -1) return null;
+  const recommended = recommendationNumber(lines[at]);
+  const found = [];
+  for (const line of lines.slice(0, at).reverse()) {
+    const stripped = line.trim();
+    if (!stripped) continue;
+    const match = /^(\d+)\.\s+\S/.exec(stripped);
+    if (!match) break;
+    found.push({ number: Number(match[1]), label: stripped });
+  }
+  found.reverse();
+  if (!found.length || found[0].number !== 1) return null;
+  if (found.length < OUTPUT_LIMITS.MIN_CHOICES) {
+    throw fail("too_few_choices", "button choices need at least two numbered lines; put each choice on its own line", RangeError);
+  }
+  if (found.length > OUTPUT_LIMITS.MAX_CHOICES) {
+    throw fail("too_many_choices", `button choices allow at most ${OUTPUT_LIMITS.MAX_CHOICES} numbered lines (found ${found.length})`, RangeError);
+  }
+  return { choices: found, recommended };
+}
+
+// Split a body into a root post and thread replies. Only an explicit `===THREAD===` line splits.
+export function splitThread(text) {
   const raw = toText(text).trim();
-  if (!raw) return { root: "", replies: [], explicit: false, auto: false };
-  if (MARKER_LINE.test(raw)) {
-    const parts = raw.split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
-    const [root = "", ...replies] = parts;
-    if (replies.length > maxReplies) throw new RangeError(`a thread post can contain at most ${maxReplies} replies`);
-    return { root, replies, explicit: true, auto: false };
+  if (!raw) return { root: "", replies: [] };
+  if (!MARKER_LINE.test(raw)) return { root: raw, replies: [] };
+  const [root = "", ...replies] = raw.split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+  if (replies.length > OUTPUT_LIMITS.MAX_REPLIES) {
+    throw fail("too_many_replies", `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies`, RangeError);
   }
-  if (!autoSplit || visibleLength(raw) <= maxRoot) return { root: raw, replies: [], explicit: false, auto: false };
-
-  const paragraphs = raw.split(/\n{2,}/).map((part) => part.trim()).filter(Boolean);
-  let root = "";
-  let used = 0;
-  while (used < paragraphs.length) {
-    const candidate = root ? `${root}\n\n${paragraphs[used]}` : paragraphs[used];
-    if (visibleLength(candidate) > maxRoot) break;
-    root = candidate;
-    used += 1;
-  }
-  const remaining = paragraphs.slice(used);
-  if (!root) {
-    const [head, rest] = cutAt(remaining[0], maxRoot);
-    root = head;
-    remaining[0] = rest;
-  }
-  const replies = chunkParagraphs(remaining.filter(Boolean), replyMax);
-  if (replies.length > maxReplies) throw new RangeError(`text needs ${replies.length} thread replies, but at most ${maxReplies} are supported`);
-  return { root, replies, explicit: false, auto: replies.length > 0 };
+  return { root, replies };
 }
 
-// Check a body against the output rules. Never throws for bad content; read `ok`, `errors`, `warnings`.
-export function validateOutput(text, { maxRoot = rootMax(), requireHeader = false, requireClosing = false, allowLong = false } = {}) {
-  const errors = [];
-  const warnings = [];
-  const flag = (list, code, message) => list.push({ code, message });
+// A root whose second line is not blank gets one blank line after the first line (the Python CLI does the same).
+function withHeaderGap(root) {
+  const lines = root.split("\n");
+  if (lines.length > 1 && lines[1].trim()) lines.splice(1, 0, "");
+  return lines.join("\n");
+}
 
-  let parts = { root: "", replies: [] };
-  try {
-    parts = splitThread(text);
-  } catch (error) {
-    flag(errors, "too_many_replies", error.message);
-    parts = { root: toText(text).split(MARKER_LINE)[0].trim(), replies: [] };
+function commonErrors(part, flag) {
+  const plain = part.replace(CODE_SPANS, "");
+  if (/[—–]/.test(plain)) flag("dash", "em dashes and en dashes are not allowed; use commas or colons");
+  if (/^#{1,6}\s/m.test(plain)) flag("heading", "markdown # headings are not allowed; use one bold header line");
+  if (/^---+\s*$/m.test(plain)) flag("horizontal_rule", `--- horizontal rules are not allowed; use a blank line or ${THREAD_MARKER}`);
+  if (/^1\.\s+[^/\n]+\/\s*2\.\s+/m.test(plain)) flag("inline_choices", "numbered choices must not be packed onto one slash-separated line");
+  if (/\*\*[^*\n]*`\*\*|\*\*`[^`\n]*\*\*/.test(part)) flag("bold_backtick", "bold markers overlap backticks and break Slack markdown; keep labels plain");
+  let previousNumbered = false;
+  for (const line of part.split("\n")) {
+    const stripped = line.trim();
+    const match = /^(\d+)\.\s+\S/.exec(stripped);
+    if (match) {
+      if (!previousNumbered && Number(match[1]) !== 1) flag("numbering", `numbered lists must start at 1 (${stripped.slice(0, 30)})`);
+      previousNumbered = true;
+    } else if (stripped) {
+      previousNumbered = false;
+    }
   }
-  const { root, replies } = parts;
-  if (!root) flag(errors, "empty", "message body is empty");
+}
 
-  const everything = [root, ...replies].join("\n\n");
-  const plain = everything.replace(CODE_SPANS, "");
-  if (/[\u2014\u2013]/.test(plain)) flag(errors, "dash", "em dashes and en dashes are not allowed; use commas or colons");
-  if (/^---+\s*$/m.test(plain)) flag(errors, "horizontal_rule", `--- horizontal rules are not allowed; use a blank line or ${THREAD_MARKER}`);
-  if (/^#{1,6}\s/m.test(plain)) flag(errors, "heading", "markdown # headings are not allowed; use one bold header line");
+// The one rule list. Both validateOutput (raw text) and composeMessage (structured input) run it.
+// Defaults are strict: a header and a closing signal are required unless the caller opts out by name.
+function checkParts({ root, replies }, { maxRoot = OUTPUT_LIMITS.MAX_ROOT_CHARS, requireHeader = true, requireClosing = true, allowLong = false } = {}, seed = []) {
+  const errors = [...seed];
+  const warnings = [];
+  const flagIn = (list) => (code, message) => list.push({ code, message });
+  const flag = flagIn(errors);
+
+  if (!root) flag("empty", "message body is empty");
+  const header = parseHeader(root);
+  if (requireHeader && !header) flag("missing_header", "first line must be **owner / task**");
+  commonErrors(root, flag);
 
   const length = visibleLength(root);
   if (length > maxRoot) {
-    const message = `root is ${length} characters, over the ${maxRoot} limit; keep the root short and put details after a ${THREAD_MARKER} line`;
-    flag(allowLong ? warnings : errors, "over_budget", message);
+    flagIn(allowLong ? warnings : errors)("over_budget", `root is ${length} characters, over the ${maxRoot} limit; keep the root short and put details after a ${THREAD_MARKER} line`);
   }
 
-  const header = parseHeader(root);
-  if (!header) {
-    if (requireHeader) flag(errors, "missing_header", "first line must be **owner / task**");
-  } else if (!header.blankAfter) {
-    flag(requireHeader ? errors : warnings, "header_blank_line", "put one blank line after the **owner / task** header");
+  const checkChoices = (part) => {
+    try {
+      return extractChoices(part);
+    } catch (error) {
+      flag(error.rule || "choices", error.message);
+      return null;
+    }
+  };
+  const choices = checkChoices(root);
+  for (const reply of replies) {
+    commonErrors(reply, flag);
+    checkChoices(reply);
   }
 
   const closing = parseClosing(replies.length ? replies[replies.length - 1] : root);
-  if (!closing && requireClosing) flag(errors, "missing_closing", "end with a lone line: All set. | Handed off. | Waiting on <target>.");
+  if (!closing && requireClosing) flag("missing_closing", "end with a lone line: All set. | Handed off. | Waiting on <target>.");
 
-  return { ok: errors.length === 0, errors, warnings, length, max: maxRoot, root, replies, header, closing };
+  return { ok: errors.length === 0, errors, warnings, length, max: maxRoot, root, replies, header, closing, choices };
+}
+
+// Check raw text against the output rules. Never throws for bad content; read `ok`, `errors`, `warnings`.
+// Strict by default (header and closing required). Pass requireHeader:false / requireClosing:false to relax.
+export function validateOutput(text, options = {}) {
+  const raw = toText(text);
+  let root;
+  let replies = [];
+  const seed = [];
+  if (MARKER_LINE.test(raw)) {
+    const parts = raw.split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+    [root = "", ...replies] = parts;
+    if (replies.length > OUTPUT_LIMITS.MAX_REPLIES) {
+      seed.push({ code: "too_many_replies", message: `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies` });
+      replies = replies.slice(0, OUTPUT_LIMITS.MAX_REPLIES);
+    }
+  } else {
+    root = raw;
+  }
+  root = withHeaderGap(unescapeLineBreaks(root));
+  replies = replies.map(unescapeLineBreaks);
+  return checkParts({ root, replies }, options, seed);
+}
+
+// ---- composeMessage ----------------------------------------------------------------------------
+
+const composed = new WeakSet();
+const BRAND = Symbol("aside-kit.composed-message");
+
+// True only for objects that composeMessage returned. Spreading or cloning one loses the brand.
+export const isComposedMessage = (value) => Boolean(value) && typeof value === "object" && composed.has(value) && value[BRAND] === true;
+
+const asList = (value, name) => {
+  if (value === undefined || value === null) return [];
+  const list = Array.isArray(value) ? value : [value];
+  if (!list.every((item) => typeof item === "string")) throw fail("bad_input", `composeMessage: ${name} must be a string or an array of strings`, TypeError);
+  return list;
+};
+
+const firstLineOf = (text) => text.split("\n").find((line) => line.trim())?.trim() ?? "";
+
+function assertNoHeaderShape(text, where) {
+  if (HEADER_SHAPED.test(firstLineOf(text))) {
+    throw fail("header_spoof", `${where} must not start with a **owner / task** style line; the header is stamped from the owner and task arguments`, TypeError);
+  }
+}
+
+// Build a message that satisfies every rule or throw an Error with a deterministic `.code`.
+//   composeMessage({ owner, task, body, choices, recommended, reason, closing, thread })
+// `choices` is an array of 2 to 5 plain labels (numbered 1..N for you), `recommended` is a 1-based index,
+// `closing` is one of "All set." | "Handed off." | "Waiting on <target>.", `thread` holds extra replies.
+// A body that contains an `===THREAD===` line is split there. Opt out of the header or the closing
+// signal only by name: requireHeader:false, requireClosing:false.
+export function composeMessage(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw fail("bad_input", "composeMessage: an options object is required", TypeError);
+  const { owner, task, body, choices, recommended, reason, closing, thread, requireHeader = true, requireClosing = true } = input;
+
+  if (typeof body !== "string" || !body.trim()) throw fail("empty", "message body is empty", RangeError);
+  const pieces = toText(body).split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+  const [rootBody = "", ...bodyReplies] = pieces;
+  const threadReplies = asList(thread, "thread").flatMap((item) => toText(item).split(MARKER_LINE).map((part) => part.trim()).filter(Boolean));
+  const replyBodies = [...bodyReplies, ...threadReplies];
+  if (replyBodies.length > OUTPUT_LIMITS.MAX_REPLIES) {
+    throw fail("too_many_replies", `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies`, RangeError);
+  }
+  assertNoHeaderShape(rootBody, "body");
+  replyBodies.forEach((reply) => assertNoHeaderShape(reply, "a thread reply"));
+
+  let header = "";
+  if (requireHeader || owner !== undefined || task !== undefined) {
+    try {
+      header = formatHeader(owner, task);
+    } catch (error) {
+      throw fail("bad_header", error.message, TypeError);
+    }
+  }
+
+  let labels = [];
+  if (choices !== undefined && choices !== null) {
+    if (!Array.isArray(choices)) throw fail("bad_choices", "composeMessage: choices must be an array of labels", TypeError);
+    labels = choices.map((label) => (typeof label === "string" ? label.trim() : ""));
+    if (labels.some((label) => !label || /[\r\n]/.test(label) || /^\d+\.\s/.test(label))) {
+      throw fail("bad_choices", "each choice must be one non-empty plain line without its own number", TypeError);
+    }
+    if (labels.length === 1) throw fail("too_few_choices", "button choices need at least two numbered lines; put each choice on its own line", RangeError);
+    if (labels.length > OUTPUT_LIMITS.MAX_CHOICES) {
+      throw fail("too_many_choices", `button choices allow at most ${OUTPUT_LIMITS.MAX_CHOICES} numbered lines (got ${labels.length})`, RangeError);
+    }
+  }
+  if (labels.length) {
+    if (!Number.isInteger(recommended) || recommended < 1 || recommended > labels.length) {
+      throw fail("bad_recommended", `recommended must be an integer from 1 to ${labels.length}`, RangeError);
+    }
+  } else if (recommended !== undefined && recommended !== null) {
+    throw fail("bad_recommended", "recommended needs choices", RangeError);
+  }
+
+  let closingLine = "";
+  if (closing !== undefined && closing !== null) {
+    closingLine = String(closing).trim();
+    if (!parseClosing(`x\n\n${closingLine}`)) throw fail("bad_closing", "closing must be one of: All set. | Handed off. | Waiting on <target>.", TypeError);
+  } else if (requireClosing) {
+    throw fail("missing_closing", "end with a lone line: All set. | Handed off. | Waiting on <target>.", TypeError);
+  }
+
+  const reasonText = typeof reason === "string" ? reason.replace(/\s+/g, " ").trim() : "";
+  const card = labels.length
+    ? `\n\n${labels.map((label, index) => `${index + 1}. ${label}`).join("\n")}\nRecommendation: option ${recommended}${reasonText ? `: ${reasonText}` : "."}`
+    : "";
+  const parts = [`${header}${rootBody}${card}`, ...replyBodies];
+  if (closingLine) parts[parts.length - 1] = `${parts[parts.length - 1]}\n\n${closingLine}`;
+  const [root, ...replies] = [withHeaderGap(parts[0]), ...parts.slice(1)];
+
+  const report = checkParts({ root, replies }, { maxRoot: OUTPUT_LIMITS.MAX_ROOT_CHARS, requireHeader, requireClosing });
+  if (!report.ok) {
+    const [first] = report.errors;
+    const error = fail(first.code, first.message);
+    error.errors = report.errors;
+    throw error;
+  }
+
+  const message = {
+    owner: header ? String(owner).trim() : "",
+    task: header ? String(task).replace(/\s+/g, " ").trim() : "",
+    header: header.trimEnd(),
+    body: rootBody,
+    choices: Object.freeze(labels.map((label, index) => Object.freeze({ number: index + 1, label: `${index + 1}. ${label}` }))),
+    recommended: labels.length ? recommended : null,
+    closing: closingLine,
+    root,
+    replies: Object.freeze([...replies]),
+    text: [root, ...replies].join(`\n\n${THREAD_MARKER}\n\n`),
+    length: report.length,
+  };
+  Object.defineProperty(message, BRAND, { value: true, enumerable: false });
+  Object.freeze(message);
+  composed.add(message);
+  return message;
 }

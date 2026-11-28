@@ -120,3 +120,13 @@ test("streamReply without sessionStatus never touches session APIs, and rejects 
   assert.deepEqual(calls.map((call) => call.method), ["chat.startStream", "chat.postMessage"]);
   await assert.rejects(streamReply({ ...base, sessionStatus: "bogus", chunks: ["x"], api: fn }), RangeError);
 });
+
+test("S7: streamReply is thread-only, so streaming cannot bypass the 450 character root rule", async () => {
+  const { calls, fn } = mockApi();
+  for (const thread of [undefined, "", null]) {
+    await assert.rejects(streamReply({ token: "T", channel: "D1", thread, chunks: ["root post"], api: fn }), (error) => error.code === "ERR_THREAD_REQUIRED" && /thread is required/.test(error.message));
+  }
+  await assert.rejects(streamReply({ token: "T", channel: "D1", chunks: "x", blocks: [{ type: "actions", elements: [] }], api: fn }), (error) => error.code === "ERR_THREAD_REQUIRED");
+  assert.deepEqual(calls, [], "nothing reaches Slack without a thread");
+  assert.equal((await streamReply({ ...base, chunks: ["ok"], api: fn })).mode, "stream");
+});

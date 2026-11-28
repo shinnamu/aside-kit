@@ -1,10 +1,12 @@
 // slack-unbutton: remove a bot post's actions block and leave a small context note.
-// The original text can come from stdin, the local posts cache, or conversations.history.
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+// The original text can come from stdin, the saved ask record, or conversations.history.
+// Spending the ask (the single-use claim) happens first; the chat.update only tidies the screen.
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveStateDir } from "./state-dir.mjs";
-import { buildUnbuttonBlocks, noteFor } from "./render.mjs";
+import { claimAsk, listAsks } from "./asks.mjs";
+import { noteFor, renderClosed } from "./render.mjs";
 import { api } from "./slack-stream.mjs";
 
 // The shared transport (GET for read methods, POST otherwise) lives in slack-stream.mjs.
@@ -14,16 +16,22 @@ export function defaultStateDir(env = process.env) {
   return resolveStateDir(env);
 }
 
-// The pure block rebuilding lives in render.mjs; it is re-exported here for existing imports.
-export { buildUnbuttonBlocks, noteFor };
-
-export async function unbutton({ token, channel, ts, said = "", body = "", postsDir, now = new Date(), api: apiFn = api }) {
+// Close the buttons of one post. Pass `record` when the caller already spent the ask through the gate;
+// otherwise the open ask for (channel, ts) is claimed here. `anchor` is the 12 hex characters of the
+// trace head to stamp into the note.
+export async function unbutton({ token, channel, ts, said = "", body = "", stateDir, record = null, anchor = "", now = new Date(), api: apiFn = api }) {
   if (!token) throw new Error("unbutton: SLACK_BOT_TOKEN is required");
   if (!channel || !ts) throw new Error("unbutton: channel and ts are required");
-  const posts = postsDir || path.join(defaultStateDir(), "posts");
-  const saved = path.join(posts, `${channel}_${ts}.md`);
-  const cached = existsSync(saved) ? readFileSync(saved, "utf8").trim() : "";
-  const text = body.trim() || cached;
+  const dir = stateDir || defaultStateDir();
+  let ask = record;
+  if (!ask) {
+    const open = listAsks(dir, { channel, ts })[0];
+    const claimed = open ? claimAsk(dir, open.id, now.getTime()) : null;
+    if (claimed?.ok) ask = claimed.record;
+  }
+  if (!ask && !body.trim() && listAsks(dir, { done: true, channel, ts }).length) return { ok: true, mode: "already-done" };
+
+  const text = body.trim() || ask?.text || "";
   let message;
   let historyError = "";
   if (text) {
@@ -33,18 +41,14 @@ export async function unbutton({ token, channel, ts, said = "", body = "", posts
     historyError = history?.error || "";
     message = (history?.messages || []).find((item) => item.ts === ts);
   }
-  if (!message && existsSync(path.join(posts, "done", `${channel}_${ts}.md`))) return { ok: true, mode: "already-done" };
   if (!message) return { ok: false, error: historyError || "message-not-found" };
   if (!text && !(message.blocks || []).some((block) => block.type === "actions")) return { ok: true, mode: "no-actions" };
 
-  const note = noteFor(said, now);
-  const blocks = buildUnbuttonBlocks(message, note);
+  const note = noteFor(said, now, anchor);
+  const source = message.blocks?.length ? message.blocks : [{ type: "markdown", text: message.text || "" }];
+  const blocks = renderClosed(source, note);
   const update = await apiFn("chat.update", token, { channel, ts, text: message.text || note, blocks });
   if (!update?.ok) return { ok: false, error: update?.error || "chat.update failed" };
-  try {
-    mkdirSync(path.join(posts, "done"), { recursive: true });
-    renameSync(saved, path.join(posts, "done", `${channel}_${ts}.md`));
-  } catch {}
   return { ok: true, mode: "updated", note, blocks, response: update };
 }
 

@@ -613,6 +613,7 @@ export function createMeasurer(options = {}) {
       badge,
       description,
       measuredAt: formatHHMM(now()),
+      measuredAtMs: now().getTime(),
       theme: defaults.theme,
       facts,
       options: optionsList,

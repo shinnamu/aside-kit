@@ -30,49 +30,67 @@ Aside 이름과 마크는 각 권리자의 소유입니다. MIT 라이선스는 
 
 ## 선택적 노출: 편집 가이드로서의 라이브러리
 
-v1.1부터 `aside-kit`은 스크립트 묶음이 아니라, 좁게 고른 부품만 밖에 내놓는 무의존성 ESM 라이브러리입니다. `libghostty`나 Apple의 선별된 API처럼 안에 있는 파일을 전부 공개하지 않고, 다듬은 작은 부품 몇 개만 약속합니다. 이 좁은 `"exports"` 지도가 편집 가이드입니다. 출력 길이, 머리말, 선택지 버튼, 소유자 검사 같은 규칙이 문서에만 있지 않고 실행되는 함수로 들어 있습니다. 지도에 없는 파일은 Node.js가 `ERR_PACKAGE_PATH_NOT_EXPORTED`로 막습니다.
+v1.1부터 `aside-kit`은 스크립트 묶음이 아니라, 좁게 고른 부품만 밖에 내놓는 무의존성 ESM 라이브러리입니다. `libghostty`나 Apple의 선별된 API처럼 안에 있는 파일을 전부 공개하지 않고, 다듬은 작은 부품 17개만 약속합니다. 이 좁은 `"exports"` 지도가 편집 가이드입니다. 출력 길이, 머리말, 선택지 버튼, 소유자 검사 같은 규칙이 문서에만 있지 않고 실행되는 함수로 들어 있습니다. 나중에 여는 것은 공짜이고 닫는 것은 깨는 변경이므로, 처음에는 좁게 엽니다.
 
 ### 공개 exports 지도
 
-| 하위 경로 | 파일 | 내놓는 것 |
+하위 경로 5개와 `package.json`뿐입니다. 각 경로는 구현 파일이 아니라 이름을 하나씩 적은 얇은 파일(`export *` 없음)을 가리킵니다. 이름 하나를 여는 일은 `tests/public-api.test.mjs`의 이름 스냅샷을 고쳐야 하는, 리뷰되는 변경입니다.
+
+| 하위 경로 | 파일 | 내놓는 이름 |
 |---|---|---|
-| `aside-kit/slack` | `slack/index.mjs` | 아래 부품을 한데 모은 대표 진입점 |
-| `aside-kit/slack/output` | `slack/lib/output.mjs` | `parseHeader`, `formatHeader`, `validateOutput`(최상위 450자 한도, `---` 금지, 초과 표시), `splitThread`(`===THREAD===`, 선택적 자동 분리) |
-| `aside-kit/slack/render` | `slack/lib/render.mjs` | `extractChoices`, `renderMessageBlocks`, `renderChoiceButtons`, `renderUnbuttonedReply`(글로 답하면 버튼을 한 번만 거둠) |
-| `aside-kit/slack/stream` | `slack/lib/slack-stream.mjs` | `GET_METHODS`(읽기 메서드는 HTTP GET), `api`, `setAgentStatus`(`processing`, `active`, `suspended`, `closed`, rename, 폴백), `streamReply` |
-| `aside-kit/slack/gate` | `slack/lib/gate.mjs` | 소유자 검사, `isValidResponseUrl`, `createTraceSink`, `verifyTrace`, `createKillSwitch` |
-| `aside-kit/slack/receiver` | `slack/lib/slack-buttons.mjs` | Socket Mode 수신기, `autoUnbuttonOnReply`, Stop 버튼 kill switch 연결 |
-| `aside-kit/pulse/contract` | `pulse/lib/contract.mjs` | `validateSnapshot`, `loadContracts`(1비트 Pulse 계약) |
+| `aside-kit/slack/output` | `slack/output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `OUTPUT_LIMITS` |
+| `aside-kit/slack/render` | `slack/render.mjs` | `renderMessage`, `renderClosed` |
+| `aside-kit/slack/gate` | `slack/gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
+| `aside-kit/slack/stream` | `slack/stream.mjs` | `streamReply`, `setAgentStatus` |
+| `aside-kit/pulse/contract` | `pulse/contract.mjs` | `validateSignal`, `validateSnapshot`, `isStale`, `PULSE_CONTRACT` |
 | `aside-kit/package.json` | `package.json` | 메타데이터 |
 
-`slack/lib/state-dir.mjs`나 `pulse/daemon/auth.mjs` 같은 내부 파일은 일부러 내놓지 않습니다. 이 패키지는 `private`이라 npm 레지스트리에 올리지 않고, 저장소 안에서는 패키지 자기 참조로, 다른 프로젝트에서는 git 의존성이나 복사로 같은 이름을 씁니다.
+`exports`는 **패키지 이름으로 가져올 때만** 내부 파일을 막습니다. `aside-kit/slack/lib/gate.mjs` 같은 경로는 `ERR_PACKAGE_PATH_NOT_EXPORTED`로 실패하지만, 저장소를 내려받아 상대 경로로 깊이 가져오는 것까지 막지는 못합니다. 이 패키지는 `private`이라 npm 레지스트리에 올리지 않고, 저장소 안에서는 패키지 자기 참조로, 다른 프로젝트에서는 git 의존성이나 복사로 같은 이름을 씁니다.
+
+### 열지 않은 것과 그 이유
+
+열지 않은 것이 편집 지침입니다.
+
+| 열지 않은 것 | 이유 |
+|---|---|
+| 날 `api()`, `GET_METHODS`, `buildApiRequest` | 편집 규칙을 우회하는 길이 됩니다. Slack으로 가는 공개 경로는 `composeMessage`, `renderMessage` 하나뿐입니다. |
+| 여러 번 쓰는 버튼 | 동의는 일회용입니다. 버튼은 `createGate().ask()`가 만든 요청 하나에 묶이고, 한 번 쓰이면 `replayed`로 거절됩니다. |
+| `ALLOW_ANY_USER`, 환경 변수로 읽는 소유자 함수 | 라이브러리는 환경을 읽지 않습니다. `createGate({ ownerId })`는 인자로 받은 소유자만 통과시킵니다. 환경 변수는 CLI와 수신기 경계의 일이고 실험 전용입니다. |
+| 상태 폴더 경로(`resolveStateDir`) | 경로는 참조 구현의 사정이지 계약이 아닙니다. `stateDir`은 `createGate`에 인자로 넘깁니다. |
+| `MiniWebSocket`, `inspectFrameHeader`, 수신기 전체 | 이름 44개를 열어도 수신기를 시작할 진입점이 없었습니다. 진입점(`startReceiver`)이 생기면 그때 엽니다. CLI(`node slack/lib/slack-buttons.mjs`)는 그대로입니다. |
+| `loadContracts`, 열거 상수 | 로컬 DB 경로와 포트는 참조 데몬의 사정입니다. 계약은 얼린 `PULSE_CONTRACT` 하나로 내놓습니다. |
+| `autoSplit`, `splitThread`, `rootMax` | 450자를 넘으면 실패하고 사람이 `===THREAD===`로 나눕니다. 대신 잘라 주는 기능과 환경 변수로 푸는 한도는 편집 지침과 모순입니다. |
+| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | 멈춤, 기록, 일회용 검사는 `createGate` 한 문 뒤에 있습니다. 멈춤을 푸는 한 줄(`bindKillSwitch`)은 공개할 수 없습니다. |
 
 ### 30초 소비자 확인
 
-`examples/minimal-bot.mjs`는 공개 하위 경로만 import하는 35줄 이하 예제입니다. 네트워크와 토큰 없이 실행됩니다.
+`examples/minimal-bot.mjs`는 공개 하위 경로 3개만 import하는 25줄 이하 예제입니다. 네트워크와 토큰 없이 실행됩니다.
 
 ```bash
 node examples/minimal-bot.mjs
 ```
 
-머리말과 450자 검사, 선택지 버튼 만들기, 글 답장으로 버튼 거두기, 해시 사슬 기록과 변조 검출, kill switch 이후 호출 차단을 차례로 보여 줍니다.
+`createGate`로 문을 열고, `composeMessage`로 규칙에 맞는 글을 만들고, `renderMessage`로 버튼을 달고, `gate.admit`이 소유자 클릭을 받아들이고, 같은 클릭의 재사용과 소유자 아닌 사람의 클릭을 거절하고, `gate.halt` 뒤의 클릭을 막고, 기록이 온전함을 확인합니다.
 
 ```text
-header: demo / minimal bot | valid: true | 145/450 chars
-buttons: choice_1,choice_2
-buttons left after typed reply: 0
-second typed reply consumed: false
+owner click: true
+same click again: replayed
+someone else: not_owner
+after halt: halted
 trace intact: true
-trace tampered: false
-blocked after halt: ERR_KILL_SWITCH_HALTED aborted=true onHalt=1
 ```
 
-### gate: 여러 에이전트를 위한 안전 부품
+### gate: 여러 에이전트를 위한 안전 부품, 그리고 정직한 범위
 
-- 소유자 검사는 fail-closed입니다. `SLACK_OWNER_ID`가 없으면 아무도 통과하지 못합니다.
-- 일회용 동의입니다. 버튼은 사람이 한 번 고르거나 글로 답하면 거두어지고, 같은 글에서 다시 쓸 수 없습니다(`renderUnbuttonedReply`, `autoUnbuttonOnReply`).
-- 변조 감지 기록입니다. `createTraceSink`는 SHA-256 해시 사슬로 이어진 추가 전용 JSONL을 쓰고, `verifyTrace`는 앞쪽 기록 하나라도 바뀌면 그 위치를 알려 줍니다.
-- Stop 버튼 kill switch입니다. `createKillSwitch`는 `AbortSignal`을 중단하고 이후 행동을 막으며, 수신기는 `agent_session_stopped` 이벤트에 이를 연결합니다.
+`createGate({ ownerId, stateDir })` 하나가 네 가지를 고정된 순서(소유자, 멈춤, 일회용 선점과 만료, 기록)로 묶습니다. 아래는 코드가 실제로 하는 일과 하지 않는 일입니다.
+
+- **소유자 검사는 fail-closed입니다.** `ownerId`가 없으면 `createGate`가 던집니다. 소유자가 아닌 사람의 클릭은 `not_owner`로 거절되고 기록됩니다.
+- **일회용 동의는 누르는 시점에 강제됩니다.** 클릭과 글 답장은 같은 선점(`posts/<id>.json`을 `posts/done/`으로 `renameSync`)을 거칩니다. 이 이름 바꾸기는 원자적이라, 클릭과 답장이 겹쳐도 하나만 통과하고 다른 하나는 `replayed`로 거절됩니다. 열린 기록이 없는 클릭(이미 쓰였거나 처음부터 없음)은 `replayed` 또는 `unknown`으로 거절되고 기록됩니다. 기록은 24시간 뒤 `expired`가 됩니다. 순서는 선점, 기록, 전달, 화면 갱신입니다.
+- **글 답장으로 버튼을 거두는 범위는 DM입니다.** manifest가 `message.im`만 구독하므로, 채널에 올린 버튼 글에 글로 답해도 버튼이 자동으로 거두어지지 않습니다(클릭은 여전히 일회용입니다). 채널 글까지 넓히려면 `message.channels` 구독을 직접 추가해야 합니다. 버튼 글이 스레드 답글이어도, 같은 스레드의 열린 요청은 찾아서 거둡니다.
+- **기록은 제자리 수정을 스스로 잡습니다.** `createGate`가 `<stateDir>/trace.jsonl`에 SHA-256 해시 사슬로 이어진 JSONL을 씁니다. 항목을 고치거나 지우거나 순서를 바꾸면 `verifyTrace`가 그 위치를 알려 주고, 해시가 덮지 않는 필드가 붙어도 거부합니다. 여러 프로세스가 같은 파일에 써도 잠금과 디스크 재독으로 사슬이 갈라지지 않고, 쓰다 죽어 마지막 줄만 깨졌다면 조각을 `trace.torn-<시각>`으로 옮기고 `trace.recovered`를 남긴 뒤 계속합니다. Slack 봇, 사용자, 앱 수준 토큰과 `hooks.slack.com/actions|commands/` 경로는 해시 전에 가려지고, 훅 결과에는 본문 대신 `sha256`만 남깁니다.
+- **그러나 로컬 기록만으로는 잘라내기와 전체 재작성을 잡지 못합니다.** 상태 폴더에 쓸 수 있는 쪽(같은 사용자로 도는 에이전트)은 해시를 처음부터 다시 계산할 수 있습니다. 이를 잡으려면 파일 밖에 둔 anchor와 대조해야 합니다. 수신기가 버튼을 닫을 때 Slack의 맥락 줄에 머리 해시 앞 12자를 붙입니다(`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). 그 12자를 `gate.verify({ anchor })`나 `verifyTrace(lines, { anchor })`에 넘기면, 그 항목이 사슬에 아직 있는지 확인합니다. 같은 사용자 권한 아래에서 로컬 기록만으로 변조 불가를 만들 수는 없습니다.
+- **Stop 버튼은 부분이 아니라 전체를 멈춥니다.** `gate.halt`는 `<stateDir>/halted.json`(`{ reason, channel, thread, at }`)을 동기로 쓰고, `AbortSignal`을 중단하고, `onHalt`를 부르고, 그다음 기록합니다(기록이 실패해도 멈춤은 막히지 않습니다). 수신기는 재시작해도 멈춘 채로 뜨고, `slack_cli.py`의 `post`와 `edit`, 스트림 CLI는 이 파일이 있으면 종료 코드 3으로 끝납니다. 선택 설정 `ON_HALT_CMD`는 `ON_ACTION_CMD`와 같은 모양의 훅으로 에이전트 런타임에 정지를 전달합니다. 재개는 소유자가 `node slack/lib/slack-buttons.mjs resume`을 실행하고 수신기를 다시 시작하는 명시적 행동이고, 기록에 남습니다. 범위는 전역입니다(어느 스레드의 Stop이든 모두 멈춥니다). 같은 사용자 권한이면 파일을 지울 수도 있으므로, 이것은 사고를 막는 안전장치이지 적대적 에이전트를 막는 경계가 아닙니다.
+- **훅 자식 프로세스는 `SLACK_APP_TOKEN`을 물려받지 않습니다.** 봇 토큰만 남습니다.
 
 ## 패키지
 
@@ -93,7 +111,7 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test`는 Slack payload 생성, 소유자 검사, Feature Lab, Pulse 데몬, 확장 구조, Native Messaging 프레이밍을 검사합니다. 공개 API(자기 참조 import, 비공개 경로 차단, hash 사슬, kill switch)와 `examples/minimal-bot.mjs` 실행도 함께 검사합니다.
+- `npm test`는 Slack payload 생성, 소유자 검사, Feature Lab, Pulse 데몬, 확장 구조, Native Messaging 프레이밍을 검사합니다. 공개 API(경로별 이름 스냅샷 17개, 비공개 경로 차단, 일회용 선점, 영속 멈춤, hash 사슬)와 `examples/minimal-bot.mjs` 실행, Node와 Python이 같은 규칙을 쓰는지 보는 공용 사례 검사도 함께 합니다.
 - `--dry-run`은 Native Messaging host manifest와 launchd plist를 실제로 쓰지 않고 생성될 내용만 출력합니다.
 - 외부 npm dependency가 없으므로 `npm install` 없이 바로 실행할 수 있습니다.
 

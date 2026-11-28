@@ -30,49 +30,67 @@ The two packages can be used independently. `slack/` is an OS-agnostic Slack con
 
 ## Selective exposure as an editorial guide
 
-Since v1.1, `aside-kit` is a dependency-free ESM library that exposes a narrow set of curated parts instead of a flat bundle of scripts. Like `libghostty` or Apple's curated APIs, it does not publish every file inside. It promises a few small, well-shaped primitives. The narrow `"exports"` map is the editorial guide: rules for output length, headers, choice buttons and owner checks live in executable functions, not only in prose. Node.js blocks every file outside the map with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+Since v1.1, `aside-kit` is a dependency-free ESM library that exposes a narrow set of curated parts instead of a flat bundle of scripts. Like `libghostty` or Apple's curated APIs, it does not publish every file inside. It promises 17 small, well-shaped names. The narrow `"exports"` map is the editorial guide: rules for output length, headers, choice buttons and owner checks live in executable functions, not only in prose. Opening a name later is free and closing one is a breaking change, so the map starts narrow.
 
 ### Public exports map
 
-| Subpath | File | What it exposes |
+Five subpaths plus `package.json`, nothing else. Each subpath points to a thin file that lists its names one by one (no `export *`), not to an implementation file. Opening one more name is a reviewed change: it has to edit the name snapshot in `tests/public-api.test.mjs`.
+
+| Subpath | File | Names |
 |---|---|---|
-| `aside-kit/slack` | `slack/index.mjs` | Umbrella entry that re-exports the parts below |
-| `aside-kit/slack/output` | `slack/lib/output.mjs` | `parseHeader`, `formatHeader`, `validateOutput` (450 character root limit, no `---`, over-budget flag), `splitThread` (`===THREAD===`, optional auto-split) |
-| `aside-kit/slack/render` | `slack/lib/render.mjs` | `extractChoices`, `renderMessageBlocks`, `renderChoiceButtons`, `renderUnbuttonedReply` (a typed reply consumes the buttons once) |
-| `aside-kit/slack/stream` | `slack/lib/slack-stream.mjs` | `GET_METHODS` (read methods use HTTP GET), `api`, `setAgentStatus` (`processing`, `active`, `suspended`, `closed`, rename, fallback), `streamReply` |
-| `aside-kit/slack/gate` | `slack/lib/gate.mjs` | Owner checks, `isValidResponseUrl`, `createTraceSink`, `verifyTrace`, `createKillSwitch` |
-| `aside-kit/slack/receiver` | `slack/lib/slack-buttons.mjs` | Socket Mode receiver, `autoUnbuttonOnReply`, Stop button kill switch wiring |
-| `aside-kit/pulse/contract` | `pulse/lib/contract.mjs` | `validateSnapshot`, `loadContracts` (the 1-bit Pulse contract) |
+| `aside-kit/slack/output` | `slack/output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `OUTPUT_LIMITS` |
+| `aside-kit/slack/render` | `slack/render.mjs` | `renderMessage`, `renderClosed` |
+| `aside-kit/slack/gate` | `slack/gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
+| `aside-kit/slack/stream` | `slack/stream.mjs` | `streamReply`, `setAgentStatus` |
+| `aside-kit/pulse/contract` | `pulse/contract.mjs` | `validateSignal`, `validateSnapshot`, `isStale`, `PULSE_CONTRACT` |
 | `aside-kit/package.json` | `package.json` | Metadata |
 
-Internal files such as `slack/lib/state-dir.mjs` and `pulse/daemon/auth.mjs` are deliberately not exported. The package is `private`, so it is not published to the npm registry. Inside this repository the name resolves through package self-reference. Other projects can use the same name through a git dependency or a copy.
+`exports` protects **package-name imports only**. A path such as `aside-kit/slack/lib/gate.mjs` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`, but a checkout can still import files by relative path. The package is `private` and is not published to npm: inside the repository it uses package self-reference, and other projects use a git dependency or a copy under the same name.
+
+### What is intentionally NOT exported (and why)
+
+What stays closed is the editorial guide.
+
+| Not exported | Why |
+|---|---|
+| Raw `api()`, `GET_METHODS`, `buildApiRequest` | They would be a way around the editorial rules. The one public path to Slack is `composeMessage` then `renderMessage`. |
+| Reusable buttons | Consent is single-use. A button is tied to one ask created by `createGate().ask()`, and after it is used it is refused as `replayed`. |
+| `ALLOW_ANY_USER` and the owner helpers that read the environment | The library never reads the environment. `createGate({ ownerId })` admits only the owner it was given. Environment variables belong to the CLI and receiver boundary and are for experiments only. |
+| State directory paths (`resolveStateDir`) | Paths are the reference implementation's business, not a contract. You pass `stateDir` to `createGate`. |
+| `MiniWebSocket`, `inspectFrameHeader`, the whole receiver | Opening its 44 names would still have left no entry point to start a receiver. When `startReceiver` exists it can be opened. The CLI (`node slack/lib/slack-buttons.mjs`) is unchanged. |
+| `loadContracts`, enum constants | The local DB path and port belong to the reference daemon. The contract ships as one frozen `PULSE_CONTRACT`. |
+| `autoSplit`, `splitThread`, `rootMax` | Past 450 characters the message fails and a person splits it with `===THREAD===`. A feature that cuts for you, or a limit the environment can loosen, contradicts the guide. |
+| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | Halt, trace and single-use checks live behind the one door, `createGate`. A one-liner that lifts a halt (`bindKillSwitch`) cannot be public. |
 
 ### 30-second consumer quickstart
 
-`examples/minimal-bot.mjs` is an example of at most 35 lines that imports only public subpaths. It runs with no network and no tokens.
+`examples/minimal-bot.mjs` is an example of at most 25 lines that imports only three public subpaths. It runs with no network and no tokens.
 
 ```bash
 node examples/minimal-bot.mjs
 ```
 
-It walks through header and 450 character validation, rendering choice buttons, consuming them with a typed reply, a hash-chained trace with tamper detection, and a kill switch that blocks the next call.
+It opens the door with `createGate`, builds a rule-abiding message with `composeMessage`, adds buttons with `renderMessage`, lets `gate.admit` accept the owner's click, refuses the same click again and a click from someone else, blocks a click after `gate.halt`, and confirms the trace is intact.
 
 ```text
-header: demo / minimal bot | valid: true | 145/450 chars
-buttons: choice_1,choice_2
-buttons left after typed reply: 0
-second typed reply consumed: false
+owner click: true
+same click again: replayed
+someone else: not_owner
+after halt: halted
 trace intact: true
-trace tampered: false
-blocked after halt: ERR_KILL_SWITCH_HALTED aborted=true onHalt=1
 ```
 
-### gate: safety primitives for multiple agents
+### gate: safety primitives for multiple agents, and their honest scope
 
-- The owner check is fail-closed. Without `SLACK_OWNER_ID`, nobody passes.
-- Consent is single-use. Buttons are consumed once, when a person picks one or answers in text, and cannot be reused on the same post (`renderUnbuttonedReply`, `autoUnbuttonOnReply`).
-- The trace is tamper-evident. `createTraceSink` writes append-only JSONL linked by a SHA-256 hash chain, and `verifyTrace` reports the position of the first changed entry.
-- The Stop button is a kill switch. `createKillSwitch` aborts an `AbortSignal` and blocks later actions, and the receiver wires it to the `agent_session_stopped` event.
+One `createGate({ ownerId, stateDir })` joins four checks in a fixed order (owner, halted, single-use claim and expiry, trace). Below is what the code really does and what it does not.
+
+- **The owner check is fail-closed.** `createGate` throws without an `ownerId`. A click from anyone else is refused as `not_owner` and traced.
+- **Single-use consent is enforced at click time.** Clicks and typed replies go through the same claim (`renameSync` of `posts/<id>.json` into `posts/done/`). The rename is atomic, so when a click and a reply race, only one gets through and the other is refused as `replayed`. A click with no open ask (already spent, or never there) is refused as `replayed` or `unknown` and traced. An ask expires after 24 hours (`expired`). The order is claim, trace, dispatch, screen update.
+- **Closing buttons on a typed reply is DM-only.** The manifest subscribes to `message.im` only, so typing a reply to a button post in a channel does not remove its buttons (a click is still single-use). To cover channels you would add the `message.channels` subscription yourself. When a button post was itself a thread reply, open asks in the same thread are still found and closed.
+- **The trace catches in-place edits by itself.** `createGate` writes `<stateDir>/trace.jsonl` as JSONL linked by a SHA-256 hash chain. Editing, removing or reordering an entry makes `verifyTrace` name the position, and a field the hash does not cover is rejected. Several processes can write one file: a lock and a re-read from disk keep the chain from forking, and if a crash left a torn last line, the fragment moves to `trace.torn-<time>`, a `trace.recovered` entry is written, and writing continues. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are scrubbed before hashing, and hook results store only a `sha256`, never the body.
+- **But a local trace alone cannot catch truncation or a full rewrite.** Whoever can write the state directory (an agent running as the same user) can recompute every hash from the start. Catching that takes an anchor kept outside the file. When the receiver closes a button it stamps the first 12 hex characters of the head hash into Slack's context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). Pass those 12 characters to `gate.verify({ anchor })` or `verifyTrace(lines, { anchor })` to check that the entry is still in the chain. Under the same user's permissions, a local trace alone cannot be made tamper-proof.
+- **The Stop button halts everything, not part of it.** `gate.halt` writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously, aborts the `AbortSignal`, calls `onHalt`, and only then traces (a trace failure cannot keep the halt from happening). A receiver restarts halted, and `post` and `edit` in `slack_cli.py` and the streaming CLI exit with code 3 while the file exists. The optional `ON_HALT_CMD` is a hook with the same shape as `ON_ACTION_CMD` that tells the agent runtime to stop. Resuming is an explicit act: the owner runs `node slack/lib/slack-buttons.mjs resume` and restarts the receiver, and it is traced. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent.
+- **Hook child processes do not inherit `SLACK_APP_TOKEN`.** Only the bot token is passed on.
 
 ## Packages
 
@@ -93,7 +111,7 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test` checks Slack payload construction, owner checks, Feature Lab, the Pulse daemon, extension structure, and Native Messaging framing. It also checks the public API (self-reference imports, blocked internal paths, hash chain, kill switch) and runs `examples/minimal-bot.mjs`.
+- `npm test` checks Slack payload construction, owner checks, Feature Lab, the Pulse daemon, extension structure, and Native Messaging framing. It also checks the public API (an exact name snapshot of 17 names, blocked internal paths, single-use claims, persistent halt, hash chain), runs `examples/minimal-bot.mjs`, and runs one shared case list through both the Node and the Python rules.
 - `--dry-run` prints the Native Messaging host manifest and launchd plist without writing them.
 - There are no external npm dependencies, so you can run everything without `npm install`.
 

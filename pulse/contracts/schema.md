@@ -84,6 +84,7 @@ The part catalog in `contracts/parts.json` contains exactly:
   "badge": "pmset measured",
   "description": "The Mac is being kept awake while Aside is running.",
   "measuredAt": "06:25",
+  "measuredAtMs": 1795926300000,
   "theme": "dark",
   "facts": {
     "sleepDisabled": true,
@@ -127,6 +128,10 @@ The part catalog in `contracts/parts.json` contains exactly:
   "parts": []
 }
 ```
+
+The snapshot has two layers. The core 1-bit signal is `ok`, `mode`, `lit`, `headline`, `measuredAt`, `options` and the optional `measuredAtMs`: `validateSignal` checks only these and allows any other key, so another implementation can speak the contract without inventing macOS facts. The remaining fields (`facts`, `identity`, `workmode`, `external`, `parts`, ...) belong to the reference daemon and are checked by `validateSnapshot`, which also allows unknown keys.
+
+`measuredAtMs` is the measurement time in epoch milliseconds (additive; older consumers ignore it). `measuredAt` is only `HH:MM` and cannot tell yesterday's reading from today's. A consumer calls `isStale(snapshot, { now, maxAgeMs })` (default 120000 ms): a missing `measuredAtMs`, an older reading, or one far in the future is stale, and stale means unknown, never lit.
 
 ### `GET /v1/routines`
 

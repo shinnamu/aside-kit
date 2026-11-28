@@ -4,14 +4,16 @@
 import tls from "node:tls";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureStateDir, resolveStateDir } from "./state-dir.mjs";
 import { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId } from "./owner-check.mjs";
 import { GET_METHODS, api, setAgentStatus } from "./slack-stream.mjs";
 import { unbutton } from "./slack-unbutton.mjs";
-import { createKillSwitch, haltOnStop } from "./gate.mjs";
+import { listAsks } from "./asks.mjs";
+import { createGateInternal, haltOnStop, isValidResponseUrl, scrubText, sha256 } from "./gate.mjs";
+import { renderClosed, selectedNote } from "./render.mjs";
 
 export { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId };
 // One transport for the whole kit: GET for read methods, JSON POST for the rest (see slack-stream.mjs).
@@ -73,7 +75,8 @@ export function defaultStateDir(env = process.env) {
   return resolveStateDir(env);
 }
 
-const scrub = (value) => String(value).replace(/wss?:\/\/\S+/g, "wss://...").replace(/xox[a-z]-[\w-]+/g, "xox...");
+// Logs hide socket URLs, Slack tokens (bot, user and app-level) and the secret path of webhook URLs.
+const scrub = (value) => scrubText(String(value).replace(/wss?:\/\/\S+/g, "wss://..."));
 export const log = (event, detail = "") => {
   const date = new Date();
   const pad = (number) => String(number).padStart(2, "0");
@@ -379,14 +382,26 @@ export function rotateQueueIfNeeded(stateDir = defaultStateDir(), maxBytes = QUE
   return true;
 }
 
-function hold(entry) {
-  const state = ensureStateDir(defaultStateDir());
+function hold(entry, stateDir = defaultStateDir()) {
+  const state = ensureStateDir(stateDir);
   rotateQueueIfNeeded(state);
   appendFileSync(path.join(state, "queue.jsonl"), JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\n", { mode: 0o600 });
 }
 
+// Secrets the supervised hook must never inherit. The app-level token opens Socket Mode connections:
+// a hook (or the agent it starts) holding it could open a second connection and receive clicks and
+// Stop events meant for this receiver. The bot token stays, because hooks post their replies with it.
+const HOOK_ENV_DENYLIST = ["SLACK_APP_TOKEN", "TRACE_KEY", "SLACK_TRACE_KEY"];
+
+export function hookEnv(env = process.env) {
+  const clean = { ...env };
+  for (const key of HOOK_ENV_DENYLIST) delete clean[key];
+  return clean;
+}
+
 export async function runActionHook(event, deps = {}) {
-  const command = deps.cmd ?? process.env.ON_ACTION_CMD ?? "";
+  const env = deps.env ?? process.env;
+  const command = deps.cmd ?? env.ON_ACTION_CMD ?? "";
   if (!command.trim()) return { ran: false, reason: "missing-hook" };
   const argv = commandArgv(command, event);
   if (!argv.length) return { ran: false, reason: "empty-hook" };
@@ -403,7 +418,7 @@ export async function runActionHook(event, deps = {}) {
       resolve(result);
     };
     try {
-      child = spawnFn(argv[0], argv.slice(1), { stdio: ["pipe", "ignore", "ignore"], ...(deps.signal ? { signal: deps.signal } : {}) });
+      child = spawnFn(argv[0], argv.slice(1), { stdio: ["pipe", "ignore", "ignore"], env: hookEnv(env), ...(deps.signal ? { signal: deps.signal } : {}) });
     } catch (error) {
       resolve({ ran: false, error: error.message });
       return;
@@ -419,19 +434,46 @@ export async function runActionHook(event, deps = {}) {
   });
 }
 
+// One trace entry per hook run. Only a hash of the text is stored, never the body itself.
+function recordHook(gate, event, routed) {
+  gate.record?.("hook.result", {
+    kind: event.kind || "",
+    route: routed.route,
+    ran: Boolean(routed.ran),
+    code: routed.code ?? null,
+    error: routed.error ? String(routed.error).slice(0, 120) : "",
+    channel: event.channel || "",
+    ts: event.ts || "",
+    textSha256: sha256(event.label || event.prompt || ""),
+  });
+}
+
 export async function dispatchActionEvent(event, deps = {}) {
-  const killSwitch = deps.killSwitch ?? getKillSwitch();
-  if (killSwitch.isHalted()) {
+  const gate = deps.gate ?? deps.killSwitch ?? getGate();
+  if (gate.isHalted()) {
     deps.logFn?.("halted", `${event.kind} ${event.channel || ""} ${event.ts || ""} blocked by kill switch`);
     return { route: "halted", ran: false, reason: "kill-switch" };
   }
-  const result = await runActionHook(event, { ...deps, signal: deps.signal ?? killSwitch.signal });
-  if (result.ran && result.code === 0) return { route: "hook", ...result };
+  const result = await runActionHook(event, { ...deps, signal: deps.signal ?? gate.signal });
+  // A Stop that arrived while the hook ran aborts it. That is a halt, not a hook failure: never requeue it.
+  if (gate.isHalted()) {
+    deps.logFn?.("halted", `${event.kind} ${event.channel || ""} ${event.ts || ""} hook stopped by kill switch; not held`);
+    const routed = { route: "halted", ...result };
+    recordHook(gate, event, routed);
+    return routed;
+  }
+  if (result.ran && result.code === 0) {
+    const routed = { route: "hook", ...result };
+    recordHook(gate, event, routed);
+    return routed;
+  }
   if (deps.holdable !== false) {
-    hold(event);
+    hold(event, deps.stateDir ?? defaultStateDir());
     deps.logFn?.("held", `${event.kind} ${event.channel || ""} ${event.ts || ""} -> queue.jsonl`);
   }
-  return { route: "held", ...result };
+  const routed = { route: "held", ...result };
+  recordHook(gate, event, routed);
+  return routed;
 }
 
 export async function setThreadStatus(apiFn, token, channel, thread, status, logFn = log) {
@@ -459,73 +501,118 @@ export async function markProcessing({ token, channel, thread, kind = "dm", titl
   return { ok: await setThreadStatus(apiFn, token, channel, thread, statusTextFor(kind), logFn), mode: "assistant.threads" };
 }
 
-// A human answered a button post by typing in its thread: strip the stale buttons once, and move
-// the saved post to done/ so a later reply finds nothing to change.
-export async function autoUnbuttonOnReply({ channel, thread, text = "", stateDir = defaultStateDir(), apiFn = api, token, logFn = log, now = new Date() } = {}) {
+// A human answered a button post by typing in its thread. The typed reply spends the open asks of that
+// thread through the gate (claim, then trace) before anything else, and only then tidies the screen.
+// The claim runs before the first await, so a click racing this reply cannot also be admitted.
+export async function autoUnbuttonOnReply({ gate, user = "", channel, thread, text = "", stateDir = defaultStateDir(), apiFn = api, token, logFn = log, now = new Date() } = {}) {
   if (!channel || !thread) return { cleared: false, reason: "missing-target" };
-  const posts = path.join(stateDir, "posts");
-  if (!existsSync(path.join(posts, `${channel}_${thread}.md`))) return { cleared: false, reason: "no-open-post" };
+  if (!gate) return { cleared: false, reason: "missing-gate" };
+  if (!listAsks(stateDir, { channel, thread }).length) return { cleared: false, reason: "no-open-post" };
   if (!token) return { cleared: false, reason: "missing-token" };
-  try {
-    const said = String(text).replace(/\s+/g, " ").trim();
-    const result = await unbutton({ token, channel, ts: thread, said, postsDir: posts, now, api: apiFn });
-    if (!result.ok) {
-      logFn("error", `auto-unbutton ${result.error}`);
-      return { cleared: false, reason: result.error };
-    }
-    if (result.mode === "updated") logFn("unbutton", `${channel} ${thread}`);
-    return { cleared: result.mode === "updated", mode: result.mode, note: result.note };
-  } catch (error) {
-    logFn("error", `auto-unbutton ${String(error?.message || error).split("\n")[0]}`);
-    return { cleared: false, reason: "exception" };
+  const said = String(text).replace(/\s+/g, " ").trim();
+  const taken = gate.consume({ user, channel, thread, text });
+  if (!taken.ok) {
+    logFn("ignore", `typed reply did not spend the open asks: ${taken.reason}`);
+    return { cleared: false, reason: taken.reason };
   }
+  let cleared = 0;
+  let note = "";
+  let lastError = "";
+  for (const ask of taken.asks) {
+    if (!ask.ts) {
+      logFn("error", `ask ${ask.id} has no message ts yet; its buttons were not removed`);
+      continue;
+    }
+    const closed = gate.record("ask.closed", { askId: ask.id, via: "reply", channel: ask.channel, ts: ask.ts, expired: Boolean(ask.expired) });
+    const anchor = (closed?.hash || gate.traceHead()).slice(0, 12);
+    try {
+      const result = await unbutton({ token, channel: ask.channel, ts: ask.ts, said, record: ask, anchor, stateDir, now, api: apiFn });
+      if (!result.ok) {
+        lastError = result.error;
+        logFn("error", `auto-unbutton ${result.error}`);
+        continue;
+      }
+      if (result.mode === "updated") {
+        cleared += 1;
+        note = result.note;
+        logFn("unbutton", `${ask.channel} ${ask.ts}`);
+      }
+    } catch (error) {
+      lastError = "exception";
+      logFn("error", `auto-unbutton ${String(error?.message || error).split("\n")[0]}`);
+    }
+  }
+  return { cleared: cleared > 0, mode: cleared ? "updated" : "consumed", note, count: taken.asks.length, ...(cleared || !lastError ? {} : { reason: lastError }) };
 }
 
-// Kill switch: the Stop button (agent_session_stopped) halts in-flight hooks and blocks every later action
-// until the receiver restarts or a fresh switch is bound.
-let boundKillSwitch = null;
+// ---- gate wiring --------------------------------------------------------------------------------
+// This is the boundary where the environment is read. The gate itself only ever gets plain arguments.
 
-export function bindKillSwitch(killSwitch) {
-  boundKillSwitch = killSwitch;
-  return killSwitch;
+let boundGate = null;
+
+export function bindGate(gate) {
+  boundGate = gate;
+  return gate;
 }
 
-export function getKillSwitch() {
-  if (!boundKillSwitch) boundKillSwitch = createKillSwitch({ onHalt: (state) => log("halt", state.reason) });
-  return boundKillSwitch;
+// ON_HALT_CMD uses the same template pattern as ON_ACTION_CMD ({kind} {channel} {thread} {label} ...)
+// and the same stripped environment (no SLACK_APP_TOKEN). It tells the agent runtime to stop.
+export async function runHaltHook(state, { env = process.env, gate, logFn = log, spawnFn } = {}) {
+  const command = env.ON_HALT_CMD ?? "";
+  if (!command.trim()) return { ran: false, reason: "missing-hook" };
+  const event = {
+    kind: "halt",
+    channel: state.channel || "",
+    ts: "",
+    thread: state.thread || "",
+    action: "",
+    label: state.reason,
+    prompt: `[Halt] The owner stopped the agent (${state.reason}). Stop all running work and do not start new work.`,
+  };
+  const result = await runActionHook(event, { cmd: command, env, spawnFn });
+  recordHook(gate ?? {}, event, { route: "halt-hook", ...result });
+  if (!result.ran || result.code !== 0) logFn("error", `ON_HALT_CMD failed ${result.error || `exit ${result.code}`}`);
+  else logFn("halt-hook", "ON_HALT_CMD finished");
+  return result;
 }
 
-export async function onAgentSessionStopped(event, { killSwitch = getKillSwitch(), logFn = log } = {}) {
+export function createReceiverGate(env = process.env, { stateDir = resolveStateDir(env), logFn = log, spawnFn } = {}) {
+  const gate = createGateInternal({
+    ownerCheck: (user) => isOwner(user, env),
+    stateDir,
+    onHalt: (state) => runHaltHook(state, { env, gate, logFn, spawnFn }),
+    onError: (where, error) => logFn("error", `gate ${where}: ${String(error?.message || error).split("\n")[0]}`),
+  });
+  return gate;
+}
+
+export function getGate() {
+  if (!boundGate) boundGate = createReceiverGate();
+  return boundGate;
+}
+
+// Stop button (agent_session_stopped): halt the gate. The latch file keeps it halted across restarts,
+// the signal aborts a running hook, and every later click, message and command is refused.
+export async function onAgentSessionStopped(event, deps = {}) {
+  const gate = deps.gate ?? deps.killSwitch ?? getGate();
+  const logFn = deps.logFn ?? log;
   const user = actorId(event);
   // Stopping is the safe direction, so an event without an actor is accepted (the socket envelope is
   // already authenticated by Slack). When an actor is present it must be the owner.
-  if (user && !isOwner(user)) {
+  const fromOwner = gate.isOwner ? gate.isOwner(user) : isOwner(user);
+  if (user && !fromOwner) {
     logFn("ignore", `agent_session_stopped from ${user} (not owner)`);
     return { halted: false };
   }
-  const result = haltOnStop(killSwitch, event);
+  const result = haltOnStop(gate, event);
   if (result.halted) logFn("halt", `agent_session_stopped ${result.state.meta.channel} ${result.state.meta.thread}`);
   return result;
 }
 
-export function buildClosedBlocks(message, label, now = new Date()) {
-  const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  const context = { type: "context", elements: [{ type: "mrkdwn", text: `Selected "${label}" at ${hhmm}` }] };
-  const content = (message.blocks || []).filter((block) => block.type !== "actions" && block.block_id !== "mention");
-  return [...(content.length ? content : [{ type: "markdown", text: message.text || label }]), context];
-}
-
-function movePostDone(channel, ts) {
-  try {
-    const posts = path.join(defaultStateDir(), "posts");
-    mkdirSync(path.join(posts, "done"), { recursive: true });
-    renameSync(path.join(posts, `${channel}_${ts}.md`), path.join(posts, "done", `${channel}_${ts}.md`));
-  } catch {}
-}
-
-export function ownerAuthorized(payload, kind = "event", logFn = log) {
+export function ownerAuthorized(payload, kind = "event", logFn = log, gate = null) {
   const user = actorId(payload);
-  if (!isOwner(user)) {
+  const allowed = gate?.isOwner ? gate.isOwner(user) : isOwner(user);
+  if (!allowed) {
     logFn("ignore", `${kind} from ${user || "unknown"} (not owner)`);
     return false;
   }
@@ -565,30 +652,81 @@ async function dispatchLabActions(payload, actions) {
   return handledAny;
 }
 
-export async function onBlockActions(payload) {
-  if (!ownerAuthorized(payload, "block_actions")) return;
-  const actions = payload.actions || [];
-  const labHandled = await dispatchLabActions(payload, actions);
-  const action = actions.find((item) => String(item.action_id || "").startsWith("choice_"));
-  if (!action) {
-    if (!labHandled) log("ignore", "block_actions without a supported action");
+// Everything a handler needs, with test-friendly overrides. Handlers never read the environment twice.
+function receiverContext(deps = {}) {
+  return {
+    gate: deps.gate ?? getGate(),
+    apiFn: deps.apiFn ?? api,
+    token: deps.token ?? (process.env.SLACK_BOT_TOKEN || ""),
+    logFn: deps.logFn ?? log,
+    stateDir: deps.stateDir ?? defaultStateDir(),
+    now: deps.now ?? new Date(),
+    fetchFn: deps.fetchFn ?? globalThis.fetch,
+  };
+}
+
+// When halted, the only things sent back are a one-line "Halted." and the suspended status.
+async function noticeHalted(ctx, { channel, thread }) {
+  if (!ctx.token || !channel) return false;
+  const key = `halted:${channel}:${thread || ""}`;
+  if (Date.now() - (handled.get(key) || 0) < HANDLED_TTL_MS) return false;
+  handled.set(key, Date.now());
+  pruneHandledEntries(handled);
+  try {
+    await ctx.apiFn("chat.postMessage", ctx.token, { channel, ...(thread ? { thread_ts: thread } : {}), text: "Halted." });
+  } catch (error) {
+    ctx.logFn("error", `halted notice ${String(error?.message || error).split("\n")[0]}`);
+  }
+  if (thread) {
+    try {
+      await setAgentStatus({ token: ctx.token, channel, thread, status: "suspended", api: ctx.apiFn, log: ctx.logFn });
+    } catch {}
+  }
+  return true;
+}
+
+function closedSource(message, fallback) {
+  const content = (message.blocks || []).filter((block) => block.type !== "actions" && block.block_id !== "mention");
+  return content.length ? content : [{ type: "markdown", text: message.text || fallback }];
+}
+
+// A button click. Order is fixed: halted? -> owner -> claim -> trace -> dispatch -> screen.
+// The ask is spent (atomic rename) before the hook runs, so a second click, a retry or a typed reply
+// racing this click is rejected, and a click with no open ask is refused (fail closed).
+export async function onBlockActions(payload, deps = {}) {
+  const ctx = receiverContext(deps);
+  const { gate, logFn, token } = ctx;
+  const message = payload?.message || {};
+  const channel = payload?.channel?.id || payload?.container?.channel_id;
+  const ts = message.ts || payload?.container?.message_ts;
+  const thread = message.thread_ts || ts;
+  if (gate.isHalted()) {
+    logFn("halted", `block_actions ${channel || ""} ${thread || ""}`);
+    // For a button click, admit() only records the rejection (not_owner or halted) in the trace; it spends nothing.
+    if ((payload?.actions || []).some((item) => String(item.action_id || "").startsWith("choice_"))) gate.admit(payload);
+    if (gate.isOwner(actorId(payload))) await noticeHalted(ctx, { channel, thread });
     return;
   }
-  const user = actorId(payload);
-  const message = payload.message || {};
-  const channel = payload.channel?.id || payload.container?.channel_id;
-  const ts = message.ts || payload.container?.message_ts;
-  const thread = message.thread_ts || ts;
-  const label = action.value || action.text?.text || "";
-  if (!channel || !ts) return log("error", "block_actions without channel or ts");
-  const once = `${channel}:${ts}`;
-  if (Date.now() - (handled.get(once) || 0) < 30000) return log("ignore", `second press ${once}`);
-  handled.set(once, Date.now());
-  pruneHandledEntries(handled);
-  const bot = process.env.SLACK_BOT_TOKEN || "";
-  if (!bot) return log("error", "SLACK_BOT_TOKEN missing");
+  const actions = payload?.actions || [];
+  const action = actions.find((item) => String(item.action_id || "").startsWith("choice_"));
+  if (!action) {
+    if (!ownerAuthorized(payload, "block_actions", logFn, gate)) return;
+    const labHandled = await dispatchLabActions(payload, actions);
+    if (!labHandled) logFn("ignore", "block_actions without a supported action");
+    return;
+  }
+  if (!channel || !ts) return logFn("error", "block_actions without channel or ts");
+  if (!token) return logFn("error", "SLACK_BOT_TOKEN missing");
 
-  if (channel.startsWith("D")) void markProcessing({ token: bot, channel, thread, kind: "button" });
+  const verdict = gate.admit(payload);
+  if (!verdict.ok) {
+    logFn(verdict.reason === "halted" ? "halted" : "ignore", `button rejected (${verdict.reason}) ${channel} ${ts}`);
+    if (verdict.reason === "halted" && gate.isOwner(actorId(payload))) await noticeHalted(ctx, { channel, thread });
+    return;
+  }
+
+  const label = action.value || action.text?.text || "";
+  if (channel.startsWith("D")) void markProcessing({ token, channel, thread, kind: "button", apiFn: ctx.apiFn, logFn });
   const event = {
     kind: "button",
     channel,
@@ -596,65 +734,87 @@ export async function onBlockActions(payload) {
     thread,
     action: action.action_id || "",
     label,
-    user,
+    user: actorId(payload),
     prompt: buildButtonPrompt({ channel, ts, thread, label, text: message.text || "" }),
   };
-  const routed = await dispatchActionEvent(event);
-  if (routed.route === "halted") return log("halted", `${channel} ${thread} "${label}"`);
-  log(routed.route === "hook" ? "hook" : "held", `${channel} ${thread} "${label}"`);
+  const routed = await dispatchActionEvent(event, { gate, stateDir: ctx.stateDir });
+  if (routed.route === "halted") return logFn("halted", `${channel} ${thread} "${label}"`);
+  logFn(routed.route === "hook" ? "hook" : "held", `${channel} ${thread} "${label}"`);
 
-  const blocks = buildClosedBlocks(message, label);
-  const update = await api("chat.update", bot, { channel, ts, text: message.text || label, blocks });
-  log(update.ok ? "update" : "error", update.ok ? `${channel} ${ts}` : `chat.update ${update.error}`);
-  if (update.ok) movePostDone(channel, ts);
+  const closed = gate.record("ask.closed", { askId: verdict.askId, via: "button", channel, ts });
+  const anchor = (closed?.hash || verdict.traceHead).slice(0, 12);
+  const blocks = renderClosed(closedSource(message, label), selectedNote(label, ctx.now, anchor));
+  const update = await ctx.apiFn("chat.update", token, { channel, ts, text: message.text || label, blocks });
+  logFn(update?.ok ? "update" : "error", update?.ok ? `${channel} ${ts}` : `chat.update ${update?.error}`);
 }
 
-export async function onViewSubmission(payload) {
-  if (!ownerAuthorized(payload, "view_submission")) return;
-  if (!labEnabled()) return log("ignore", "view_submission while Feature Lab is disabled");
+export async function onViewSubmission(payload, deps = {}) {
+  const ctx = receiverContext(deps);
+  if (ctx.gate.isHalted()) return ctx.logFn("halted", `view_submission ${payload?.view?.callback_id || "unknown"}`);
+  if (!ownerAuthorized(payload, "view_submission", ctx.logFn, ctx.gate)) return;
+  if (!labEnabled()) return ctx.logFn("ignore", "view_submission while Feature Lab is disabled");
   const registry = await labRegistry();
-  const ctx = labContext();
+  const lab = labContext();
   if (payload.view?.callback_id === "feature_lab_submit") {
-    await registry.handleFeatureLabSubmit(payload, ctx);
+    await registry.handleFeatureLabSubmit(payload, lab);
     return;
   }
-  const handled = await registry.dispatchViewSubmission(payload, ctx);
-  if (!handled) log("ignore", `view_submission ${payload.view?.callback_id || "unknown"}`);
+  const handledView = await registry.dispatchViewSubmission(payload, lab);
+  if (!handledView) ctx.logFn("ignore", `view_submission ${payload.view?.callback_id || "unknown"}`);
 }
 
-export async function onSlashCommand(payload) {
-  if (!ownerAuthorized(payload, "slash_command")) return;
-  if (!labEnabled()) return log("ignore", `slash command ${payload.command || "unknown"} while Feature Lab is disabled`);
+export async function onSlashCommand(payload, deps = {}) {
+  const ctx = receiverContext(deps);
+  if (ctx.gate.isHalted()) {
+    ctx.logFn("halted", `slash command ${payload?.command || "unknown"}`);
+    if (ctx.gate.isOwner(actorId(payload)) && isValidResponseUrl(payload?.response_url) && typeof ctx.fetchFn === "function") {
+      try {
+        await ctx.fetchFn(payload.response_url, { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body: JSON.stringify({ response_type: "ephemeral", text: "Halted." }) });
+      } catch (error) {
+        ctx.logFn("error", `halted notice ${String(error?.message || error).split("\n")[0]}`);
+      }
+    }
+    return;
+  }
+  if (!ownerAuthorized(payload, "slash_command", ctx.logFn, ctx.gate)) return;
+  if (!labEnabled()) return ctx.logFn("ignore", `slash command ${payload.command || "unknown"} while Feature Lab is disabled`);
   const registry = await labRegistry();
-  const handled = await registry.dispatchSlashCommand(payload, labContext());
-  if (!handled) log("ignore", `slash command ${payload.command || "unknown"}`);
+  const handledCommand = await registry.dispatchSlashCommand(payload, labContext());
+  if (!handledCommand) ctx.logFn("ignore", `slash command ${payload.command || "unknown"}`);
 }
 
-export async function onDirectMessage(event) {
-  if (event.channel_type !== "im") return log("ignore", `message channel_type=${event.channel_type}`);
+export async function onDirectMessage(event, deps = {}) {
+  const ctx = receiverContext(deps);
+  const { gate, logFn, token, apiFn } = ctx;
+  if (gate.isHalted()) {
+    logFn("halted", `message ${event?.channel || ""}`);
+    const ownerDm = event?.channel_type === "im" && !event.bot_id && (!event.subtype || event.subtype === "file_share") && gate.isOwner(event.user);
+    if (ownerDm) await noticeHalted(ctx, { channel: event.channel, thread: event.thread_ts || event.ts });
+    return;
+  }
+  if (event.channel_type !== "im") return logFn("ignore", `message channel_type=${event.channel_type}`);
   if (event.bot_id || (event.subtype && event.subtype !== "file_share")) return;
-  if (!ownerAuthorized(event, "message")) return;
+  if (!ownerAuthorized(event, "message", logFn, gate)) return;
   const channel = event.channel;
   const ts = event.ts;
   const thread = event.thread_ts || ts;
   const once = `msg:${channel}:${ts}`;
-  if (handled.has(once)) return log("ignore", `redelivery ${once}`);
+  if (handled.has(once)) return logFn("ignore", `redelivery ${once}`);
   handled.set(once, Date.now());
   pruneHandledEntries(handled);
-  const bot = process.env.SLACK_BOT_TOKEN || "";
-  if (!bot) return log("error", "SLACK_BOT_TOKEN missing");
-  void markProcessing({ token: bot, channel, thread, kind: "dm" });
-  // A typed reply in the thread of a button post consumes those buttons.
+  if (!token) return logFn("error", "SLACK_BOT_TOKEN missing");
+  // A typed reply in the thread of a button post spends those asks first (claim, trace), then the screen follows.
   if (event.thread_ts) {
-    void autoUnbuttonOnReply({ channel, thread: event.thread_ts, text: event.text || "", apiFn: api, token: bot })
-      .catch((error) => log("error", `auto-unbutton ${error.message}`));
+    void autoUnbuttonOnReply({ gate, user: event.user, channel, thread: event.thread_ts, text: event.text || "", stateDir: ctx.stateDir, apiFn, token, logFn, now: ctx.now })
+      .catch((error) => logFn("error", `auto-unbutton ${error.message}`));
   }
+  void markProcessing({ token, channel, thread, kind: "dm", apiFn, logFn });
 
   let parent = "";
   if (event.thread_ts) {
-    const replies = await api("conversations.replies", bot, { channel, ts: event.thread_ts, limit: 1 });
+    const replies = await apiFn("conversations.replies", token, { channel, ts: event.thread_ts, limit: 1 });
     parent = replies.ok ? (replies.messages?.[0]?.text || "") : "";
-    if (!replies.ok) log("error", `conversations.replies ${replies.error}`);
+    if (!replies.ok) logFn("error", `conversations.replies ${replies.error}`);
   }
   const files = (event.files || []).map((file) => file.name || file.id).join(", ");
   const actionEvent = {
@@ -667,14 +827,24 @@ export async function onDirectMessage(event) {
     user: event.user,
     prompt: buildDmPrompt({ channel, ts, thread, text: event.text || "", files, parent }),
   };
-  const routed = await dispatchActionEvent(actionEvent);
-  log(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `dm ${channel} ${ts}`);
+  const routed = await dispatchActionEvent(actionEvent, { gate, stateDir: ctx.stateDir });
+  logFn(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `dm ${channel} ${ts}`);
 }
 
-export async function onHomeOpened(event) {
-  if (!ownerAuthorized(event, "app_home_opened")) return;
-  log("home", `${event.user || "unknown"} tab=${event.tab || "unknown"}`);
+export async function onHomeOpened(event, deps = {}) {
+  const ctx = receiverContext(deps);
+  if (!ownerAuthorized(event, "app_home_opened", ctx.logFn, ctx.gate)) return;
+  ctx.logFn("home", `${event.user || "unknown"} tab=${event.tab || "unknown"}`);
 }
+
+// The events the receiver reacts to, and the manifest subscription each one needs. A test holds the
+// two manifests to this table, so an event can never be handled here without being subscribed there.
+export const EVENT_ROUTES = Object.freeze({
+  app_home_opened: Object.freeze({ subscription: "app_home_opened", handle: onHomeOpened, label: "home" }),
+  agent_session_stopped: Object.freeze({ subscription: "agent_session_stopped", handle: onAgentSessionStopped, label: "stop" }),
+  message: Object.freeze({ subscription: "message.im", handle: onDirectMessage, label: "dm" }),
+});
+export const EVENT_SUBSCRIPTIONS = Object.freeze(Object.values(EVENT_ROUTES).map((route) => route.subscription));
 
 async function openSocketUrl() {
   const appToken = process.env.SLACK_APP_TOKEN || "";
@@ -742,14 +912,9 @@ function connect() {
         onViewSubmission(envelope.payload).catch((error) => log("error", `view ${error.message}`));
       } else if (envelope.type === "slash_commands") {
         onSlashCommand(envelope.payload).catch((error) => log("error", `slash ${error.message}`));
-      } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "app_home_opened") {
-        onHomeOpened(envelope.payload.event).catch((error) => log("error", `home ${error.message}`));
-      } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "agent_session_stopped") {
-        onAgentSessionStopped(envelope.payload.event).catch((error) => log("error", `stop ${error.message}`));
-      } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "message") {
-        onDirectMessage(envelope.payload.event).catch((error) => log("error", `dm ${error.message}`));
-      } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "assistant_thread_started") {
-        log("ignore", "assistant_thread_started");
+      } else if (envelope.type === "events_api" && Object.hasOwn(EVENT_ROUTES, envelope.payload?.event?.type)) {
+        const route = EVENT_ROUTES[envelope.payload.event.type];
+        route.handle(envelope.payload.event).catch((error) => log("error", `${route.label} ${error.message}`));
       } else if (envelope.type) {
         log("ignore", `envelope ${envelope.type}`);
       }
@@ -767,6 +932,17 @@ function connect() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.on("unhandledRejection", (error) => log("error", `unhandled ${error?.message || error}`));
+  // `resume` is the owner's explicit act: remove the halt latch and trace it. Restart the receiver afterwards.
+  if (process.argv[2] === "resume") {
+    const by = ownerId() || "local-owner";
+    if (!ownerConfigured()) {
+      console.error("SLACK_OWNER_ID is required unless ALLOW_ANY_USER=1 is explicitly set");
+      process.exit(2);
+    }
+    const resumed = createReceiverGate(process.env).resume(by);
+    console.log(resumed ? "resumed: halt latch removed and traced. Restart the receiver." : "not halted: nothing to resume");
+    process.exit(0);
+  }
   const missing = [];
   if (!process.env.SLACK_BOT_TOKEN) missing.push("SLACK_BOT_TOKEN is required");
   if (!process.env.SLACK_APP_TOKEN) missing.push("SLACK_APP_TOKEN is required");
@@ -775,6 +951,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(missing.join("\n"));
     process.exit(2);
   }
+  const gate = getGate();
+  if (gate.isHalted()) log("halted", `starting halted (${gate.state().reason}); the owner resumes with: node lib/slack-buttons.mjs resume, then restarts the receiver`);
   log("start");
   connect();
 }
