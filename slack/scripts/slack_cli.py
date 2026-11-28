@@ -22,7 +22,9 @@ Environment:
   SLACK_BOT_TOKEN       required unless --dry-run
   SLACK_OWNER_ID        required only when MENTION is set
   MENTION               mention reason for a root post
-  REQUIRE_HEADER=1      validate the optional owner/desk root header shape
+  REQUIRE_HEADER=1      require the line-1 **owner / task** header on root posts
+  SLACK_POST_MAX_ROOT   root post limit in visible characters (default 450)
+  SLACK_POST_ALLOW_LONG=1  skip the root limit for one run
   ON_POST_CMD           optional hook receiving JSON on stdin after a successful post
   SLACK_SAVE_TODO_CMD   optional hook for successful root posts with MENTION
 """
@@ -47,6 +49,9 @@ RECOMMENDATION_PATTERNS = [
     re.compile(r"^\**recommend(?:ed|ation)?\s*:?\s*(?:option\s*)?(\d+)\b\s*:?", re.IGNORECASE),
 ]
 THREAD_SPLIT_RE = re.compile(r"(?m)^\s*===THREAD===\s*$")
+DEFAULT_ROOT_MAX = 450
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+SESSION_HEADER_RE = re.compile(r"^\*\*[a-z][a-z0-9_.-]*(?:/[a-z0-9_.-]+)?\s+/\s+[^*\n]{2,40}\*\*$")
 
 
 def fail(tool, message):
@@ -143,15 +148,40 @@ def check_common(text, tool):
             previous_numbered = False
 
 
+def root_max():
+    raw = os.environ.get("SLACK_POST_MAX_ROOT", "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_ROOT_MAX
+    return value if value > 0 else DEFAULT_ROOT_MAX
+
+
+def visible_length(text):
+    """Characters a reader sees: markdown link targets are hidden, only the link name counts."""
+    return len(MARKDOWN_LINK_RE.sub(r"\1", text).strip())
+
+
+def check_root_length(text, tool):
+    if os.environ.get("SLACK_POST_ALLOW_LONG") == "1":
+        return
+    limit = root_max()
+    length = visible_length(text)
+    if length > limit:
+        fail(tool, f"root post is {length} characters, over the {limit} limit (SLACK_POST_MAX_ROOT); keep the root short and put details after a ===THREAD=== line")
+
+
 def check_header(text, tool):
     nonempty = [line.strip() for line in text.split("\n") if line.strip()]
+    if nonempty and SESSION_HEADER_RE.match(nonempty[0]):
+        return
     if len(nonempty) < 2 or not nonempty[1].startswith("**"):
         fail(tool, "when REQUIRE_HEADER=1, the second non-empty line of a root post must be a bold one-line conclusion")
     if not re.match(r"^\S+/\S+\s+\S.*\s\d{4}-\d{2}-\d{2}$", nonempty[0]):
-        fail(tool, "when REQUIRE_HEADER=1, the first line must use the form owner/desk kind YYYY-MM-DD")
+        fail(tool, "when REQUIRE_HEADER=1, the first line must be **owner / task** (or the legacy owner/desk kind YYYY-MM-DD)")
 
 
-def build_payload(channel, thread, raw, is_root, tool):
+def build_payload(channel, thread, raw, is_root, tool, enforce_root_limit=False):
     text = clean_text(raw)
     if not text:
         fail(tool, "message body is empty")
@@ -163,6 +193,8 @@ def build_payload(channel, thread, raw, is_root, tool):
         if os.environ.get("REQUIRE_HEADER") == "1":
             check_header(text, tool)
     check_common(text, tool)
+    if is_root and enforce_root_limit:
+        check_root_length(text, tool)
     blocks = [{"type": "markdown", "text": text}]
     action_block = buttons(text, tool)
     mention_reason = os.environ.get("MENTION", "").strip() if is_root else ""
@@ -258,10 +290,10 @@ def post_command(argv):
             fail(tool, "message body is empty")
         if len(parts) - 1 > 5:
             fail(tool, "a thread post can contain at most five replies")
-        root_payload, root_text = build_payload(channel, "", parts[0], True, tool)
+        root_payload, root_text = build_payload(channel, "", parts[0], True, tool, enforce_root_limit=True)
         replies = [build_payload(channel, "__ROOT_TS__", part, False, tool)[0] for part in parts[1:]]
     else:
-        root_payload, root_text = build_payload(channel, thread, raw_body, not thread, tool)
+        root_payload, root_text = build_payload(channel, thread, raw_body, not thread, tool, enforce_root_limit=not thread)
         replies = []
     root_payload["unfurl_links"] = False
     root_payload["unfurl_media"] = False

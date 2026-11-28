@@ -1,6 +1,7 @@
 {
   "name": "aside-kit",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "description": "Dependency-free parts kit for a local Aside workflow, shipped as a small curated library.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -11,10 +12,21 @@
   "engines": {
     "node": ">=18"
   },
+  "exports": {
+    "./slack": "./slack/index.mjs",
+    "./slack/output": "./slack/lib/output.mjs",
+    "./slack/render": "./slack/lib/render.mjs",
+    "./slack/stream": "./slack/lib/slack-stream.mjs",
+    "./slack/gate": "./slack/lib/gate.mjs",
+    "./slack/receiver": "./slack/lib/slack-buttons.mjs",
+    "./pulse/contract": "./pulse/lib/contract.mjs",
+    "./package.json": "./package.json"
+  },
   "scripts": {
-    "test": "npm run test:slack && npm run test:pulse",
+    "test": "npm run test:slack && npm run test:pulse && npm run test:public",
     "test:slack": "node --test slack/tests/*.test.mjs slack/test.mjs",
     "test:pulse": "node pulse/test.mjs",
+    "test:public": "node --test tests/*.test.mjs",
     "check:privacy": "node tools/privacy-gate.mjs",
     "check:syntax": "node tools/check-syntax.mjs"
   }

@@ -28,6 +28,52 @@ Aside 이름과 마크는 각 권리자의 소유입니다. MIT 라이선스는 
 
 두 부품은 독립적으로 사용할 수 있습니다. `slack/`는 OS를 가리지 않는 Slack 관제실 부품이고, `pulse/`는 macOS와 Aside Browser에서만 동작하는 로컬 상태 부품입니다.
 
+## 선택적 노출: 편집 가이드로서의 라이브러리
+
+v1.1부터 `aside-kit`은 스크립트 묶음이 아니라, 좁게 고른 부품만 밖에 내놓는 무의존성 ESM 라이브러리입니다. `libghostty`나 Apple의 선별된 API처럼 안에 있는 파일을 전부 공개하지 않고, 다듬은 작은 부품 몇 개만 약속합니다. 이 좁은 `"exports"` 지도가 편집 가이드입니다. 출력 길이, 머리말, 선택지 버튼, 소유자 검사 같은 규칙이 문서에만 있지 않고 실행되는 함수로 들어 있습니다. 지도에 없는 파일은 Node.js가 `ERR_PACKAGE_PATH_NOT_EXPORTED`로 막습니다.
+
+### 공개 exports 지도
+
+| 하위 경로 | 파일 | 내놓는 것 |
+|---|---|---|
+| `aside-kit/slack` | `slack/index.mjs` | 아래 부품을 한데 모은 대표 진입점 |
+| `aside-kit/slack/output` | `slack/lib/output.mjs` | `parseHeader`, `formatHeader`, `validateOutput`(최상위 450자 한도, `---` 금지, 초과 표시), `splitThread`(`===THREAD===`, 선택적 자동 분리) |
+| `aside-kit/slack/render` | `slack/lib/render.mjs` | `extractChoices`, `renderMessageBlocks`, `renderChoiceButtons`, `renderUnbuttonedReply`(글로 답하면 버튼을 한 번만 거둠) |
+| `aside-kit/slack/stream` | `slack/lib/slack-stream.mjs` | `GET_METHODS`(읽기 메서드는 HTTP GET), `api`, `setAgentStatus`(`processing`, `active`, `suspended`, `closed`, rename, 폴백), `streamReply` |
+| `aside-kit/slack/gate` | `slack/lib/gate.mjs` | 소유자 검사, `isValidResponseUrl`, `createTraceSink`, `verifyTrace`, `createKillSwitch` |
+| `aside-kit/slack/receiver` | `slack/lib/slack-buttons.mjs` | Socket Mode 수신기, `autoUnbuttonOnReply`, Stop 버튼 kill switch 연결 |
+| `aside-kit/pulse/contract` | `pulse/lib/contract.mjs` | `validateSnapshot`, `loadContracts`(1비트 Pulse 계약) |
+| `aside-kit/package.json` | `package.json` | 메타데이터 |
+
+`slack/lib/state-dir.mjs`나 `pulse/daemon/auth.mjs` 같은 내부 파일은 일부러 내놓지 않습니다. 이 패키지는 `private`이라 npm 레지스트리에 올리지 않고, 저장소 안에서는 패키지 자기 참조로, 다른 프로젝트에서는 git 의존성이나 복사로 같은 이름을 씁니다.
+
+### 30초 소비자 확인
+
+`examples/minimal-bot.mjs`는 공개 하위 경로만 import하는 35줄 이하 예제입니다. 네트워크와 토큰 없이 실행됩니다.
+
+```bash
+node examples/minimal-bot.mjs
+```
+
+머리말과 450자 검사, 선택지 버튼 만들기, 글 답장으로 버튼 거두기, 해시 사슬 기록과 변조 검출, kill switch 이후 호출 차단을 차례로 보여 줍니다.
+
+```text
+header: demo / minimal bot | valid: true | 145/450 chars
+buttons: choice_1,choice_2
+buttons left after typed reply: 0
+second typed reply consumed: false
+trace intact: true
+trace tampered: false
+blocked after halt: ERR_KILL_SWITCH_HALTED aborted=true onHalt=1
+```
+
+### gate: 여러 에이전트를 위한 안전 부품
+
+- 소유자 검사는 fail-closed입니다. `SLACK_OWNER_ID`가 없으면 아무도 통과하지 못합니다.
+- 일회용 동의입니다. 버튼은 사람이 한 번 고르거나 글로 답하면 거두어지고, 같은 글에서 다시 쓸 수 없습니다(`renderUnbuttonedReply`, `autoUnbuttonOnReply`).
+- 변조 감지 기록입니다. `createTraceSink`는 SHA-256 해시 사슬로 이어진 추가 전용 JSONL을 쓰고, `verifyTrace`는 앞쪽 기록 하나라도 바뀌면 그 위치를 알려 줍니다.
+- Stop 버튼 kill switch입니다. `createKillSwitch`는 `AbortSignal`을 중단하고 이후 행동을 막으며, 수신기는 `agent_session_stopped` 이벤트에 이를 연결합니다.
+
 ## 패키지
 
 | 패키지 | 지원 환경 | 하는 일 | 문서 |
@@ -47,7 +93,7 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test`는 Slack payload 생성, 소유자 검사, Feature Lab, Pulse 데몬, 확장 구조, Native Messaging 프레이밍을 검사합니다.
+- `npm test`는 Slack payload 생성, 소유자 검사, Feature Lab, Pulse 데몬, 확장 구조, Native Messaging 프레이밍을 검사합니다. 공개 API(자기 참조 import, 비공개 경로 차단, hash 사슬, kill switch)와 `examples/minimal-bot.mjs` 실행도 함께 검사합니다.
 - `--dry-run`은 Native Messaging host manifest와 launchd plist를 실제로 쓰지 않고 생성될 내용만 출력합니다.
 - 외부 npm dependency가 없으므로 `npm install` 없이 바로 실행할 수 있습니다.
 
@@ -86,11 +132,12 @@ node daemon/server.mjs
 
 자세한 내용과 로컬 DB 읽기에 대한 주의사항은 [`pulse/README.md`](./pulse/README.md)와 [`pulse/README.en.md`](./pulse/README.en.md)를 참고해 주세요.
 
-## Roadmap (v1.1)
+## 로드맵
 
+- v1.1에서 선택적 `"exports"` 지도, `examples/minimal-bot.mjs`, `gate` 안전 부품, Slack 개선 4가지(GET 읽기, 글 답장 시 버튼 자동 거두기, 450자 최상위 한도, 통일된 첫 줄 머리말)를 넣었습니다.
 - 실제 Slack 워크스페이스 검증을 마친 뒤 실험용 Lab plugin 01, 04, 05를 다시 공개합니다.
 - Letta bridge를 별도 실험 기능으로 연결하는 방안을 검토합니다.
-- 현재 v1은 `02-streaming-plan`, `03-block-kit-demo`, `06-slash-commands` 세 가지 Lab plugin만 포함합니다.
+- 현재는 `02-streaming-plan`, `03-block-kit-demo`, `06-slash-commands` 세 가지 Lab plugin만 포함합니다.
 
 ## 라이선스
 

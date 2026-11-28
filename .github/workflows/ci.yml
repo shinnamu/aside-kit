@@ -26,6 +26,8 @@ jobs:
         run: npm run check:syntax
       - name: Slack tests
         run: npm run test:slack
+      - name: Public API and example
+        run: npm run test:public
       - name: Privacy gate
         run: npm run check:privacy
 

@@ -7,7 +7,8 @@ const root = dirname(fileURLToPath(import.meta.url));
 const testFiles = [
   join(root, 'tests', 'integration.test.mjs'),
   join(root, 'daemon', 'server.test.mjs'),
-  join(root, 'native-host', 'host.test.mjs')
+  join(root, 'native-host', 'host.test.mjs'),
+  join(root, 'tests', 'contract.test.mjs')
 ];
 
 if (!process.env.NODE_TEST_CONTEXT) {

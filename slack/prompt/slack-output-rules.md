@@ -6,7 +6,8 @@ This document is the default output contract for agent replies and choice cards 
 
 - Fit one phone screen. In Korean this is about 350 characters; use the same spirit in English.
 - Move long explanations to a local file and share only a one-line location.
-- Do not split one answer across several thread replies.
+- A root post is capped at 450 visible characters (`SLACK_POST_MAX_ROOT`, default 450). Link targets do not count. Over the cap, `scripts/slack-post.sh` stops and tells you to split with `===THREAD===`. `--dry-run` runs the same check without sending.
+- Put the result in the root post and the detail after `===THREAD===` (at most five thread replies). Do not split one answer into several replies for any other reason.
 - For work longer than one minute, show progress through tool-call titles instead of separate progress messages.
 
 ## Paragraphs and formatting
@@ -22,13 +23,31 @@ This document is the default output contract for agent replies and choice cards 
 - Use bold only for the first label, not for whole sentences. Protect literal `*` characters with `\*` or backticks.
 - Do not use em dashes or en dashes. Use commas or colons instead.
 
-## First two lines of an active thread
+## First line header
 
-- In a work thread lasting two or more turns, start the answer with `**task name**  `. Keep the task name within 20 characters and keep two spaces at the end of the line.
-- Put the latest result or next action within 25 characters on the second line.
-- Do not add this header to a lightweight one-shot conversation.
-- Do not put a table or card above the first line.
+- Start every root answer with one line `**owner / task**` and then one blank line. `owner` is a lowercase name such as `billing` or `team/desk`. `task` is 2 to 40 characters without asterisks.
+- Put the latest result or the next action in the first sentence of the body.
+- Do not put a table or card above the header.
 - Keep one task in one thread. Move diverging topics to a new thread.
+- `REQUIRE_HEADER=1` makes `scripts/slack-post.sh` reject a root post without this header.
+
+Example:
+
+```text
+**billing / invoice export**
+
+Exported 12 invoices. The totals match.
+
+All set.
+```
+
+## Closing and waiting signal
+
+- End the reply with one lone last line, after a blank line:
+  - `All set.` when the work is done.
+  - `Handed off.` when someone or something else has it now.
+  - `Waiting on <target>.` when you need an answer or an action. Use `Waiting on.` when the target is obvious.
+- Write these signals in English in every language so tools can read them. Do not add a localized closing phrase.
 
 ## Numbered choices and automatic buttons
 
@@ -51,7 +70,7 @@ The Korean recommendation form `추천은 N번:` is also accepted by the scripts
 
 - Use a Slack mention (`<@U…>`) based on `<SLACK_OWNER_ID>` only when the owner personally has to do something, such as signing in, paying, or approving an external action.
 - Do not mention the owner for ordinary questions or chit-chat.
-- Use reactions for state instead of repeating status emoji in the body.
+- Use reactions for state instead of repeating status emoji in the body. The receiver does not add an `eyes` reaction by itself; it shows progress with the agent session status instead.
 - Use `eyes` for read/in-progress, `white_check_mark` for done, `question` for waiting for a choice, and `construction` for blocked.
 
 ## Work language

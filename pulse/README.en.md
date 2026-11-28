@@ -14,6 +14,7 @@ This package is an unofficial community kit. It is not created or supported by t
 - `daemon/`: loopback-only Node.js daemon bound to `127.0.0.1:24719`
 - `native-host/aside-pulse-host.mjs`: Node.js Native Messaging host; no Xcode or Swift compile step
 - `contracts/`: shared identifiers, endpoints, state files, and part catalog
+- `lib/contract.mjs`: the same contract as code, exported as `aside-kit/pulse/contract`
 - `install.sh`: Native Messaging manifest installer. It creates a small launcher using the exact Node executable found at install time.
 
 Requirements: macOS, Node.js 18 or newer, and Aside Browser. There are no external npm dependencies.
@@ -111,6 +112,19 @@ Useful environment variables:
 - `ASIDE_PULSE_NO_DAEMON=1`: force the native host to use local fallback
 - `ASIDE_PULSE_DIMMED_PATH`: optional `dimmed.json` path override
 - `ASIDE_WORKMODE_CMD`: custom Awake/Sleep executable
+
+## The 1-bit contract for other UIs
+
+The signal is exactly one bit: `lit` is a boolean, and each mode (`aside_awake`, `agent_working`) has one lit or unlit option. A tray icon, a status bar or a web page can show the same signal without copying the Chrome extension. Check your reader against the contract:
+
+```js
+import { loadContracts, validateSnapshot } from "aside-kit/pulse/contract";
+
+const snapshot = await (await fetch("http://127.0.0.1:24719/v1/snapshot", { headers: { authorization: `Bearer ${token}` } })).json();
+const { ok, errors } = validateSnapshot(snapshot, loadContracts());
+```
+
+`validateSnapshot` checks the `GET /v1/snapshot` body against `contracts/schema.md`, `contracts/parts.json` and `contracts/identity.json`. It returns `{ ok, errors: [{ path, message }] }` and never throws for a bad snapshot. `loadContracts()` reads the two JSON files. The example snapshot in `schema.md` is itself a test case, so the document and the validator cannot drift apart silently.
 
 ## Verify
 

@@ -28,6 +28,52 @@ So instead of waiting for official features, it builds workaround tools. A brows
 
 The two packages can be used independently. `slack/` is an OS-agnostic Slack control-room package, while `pulse/` is a local status package that only works on macOS with Aside Browser.
 
+## Selective exposure as an editorial guide
+
+Since v1.1, `aside-kit` is a dependency-free ESM library that exposes a narrow set of curated parts instead of a flat bundle of scripts. Like `libghostty` or Apple's curated APIs, it does not publish every file inside. It promises a few small, well-shaped primitives. The narrow `"exports"` map is the editorial guide: rules for output length, headers, choice buttons and owner checks live in executable functions, not only in prose. Node.js blocks every file outside the map with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+
+### Public exports map
+
+| Subpath | File | What it exposes |
+|---|---|---|
+| `aside-kit/slack` | `slack/index.mjs` | Umbrella entry that re-exports the parts below |
+| `aside-kit/slack/output` | `slack/lib/output.mjs` | `parseHeader`, `formatHeader`, `validateOutput` (450 character root limit, no `---`, over-budget flag), `splitThread` (`===THREAD===`, optional auto-split) |
+| `aside-kit/slack/render` | `slack/lib/render.mjs` | `extractChoices`, `renderMessageBlocks`, `renderChoiceButtons`, `renderUnbuttonedReply` (a typed reply consumes the buttons once) |
+| `aside-kit/slack/stream` | `slack/lib/slack-stream.mjs` | `GET_METHODS` (read methods use HTTP GET), `api`, `setAgentStatus` (`processing`, `active`, `suspended`, `closed`, rename, fallback), `streamReply` |
+| `aside-kit/slack/gate` | `slack/lib/gate.mjs` | Owner checks, `isValidResponseUrl`, `createTraceSink`, `verifyTrace`, `createKillSwitch` |
+| `aside-kit/slack/receiver` | `slack/lib/slack-buttons.mjs` | Socket Mode receiver, `autoUnbuttonOnReply`, Stop button kill switch wiring |
+| `aside-kit/pulse/contract` | `pulse/lib/contract.mjs` | `validateSnapshot`, `loadContracts` (the 1-bit Pulse contract) |
+| `aside-kit/package.json` | `package.json` | Metadata |
+
+Internal files such as `slack/lib/state-dir.mjs` and `pulse/daemon/auth.mjs` are deliberately not exported. The package is `private`, so it is not published to the npm registry. Inside this repository the name resolves through package self-reference. Other projects can use the same name through a git dependency or a copy.
+
+### 30-second consumer quickstart
+
+`examples/minimal-bot.mjs` is an example of at most 35 lines that imports only public subpaths. It runs with no network and no tokens.
+
+```bash
+node examples/minimal-bot.mjs
+```
+
+It walks through header and 450 character validation, rendering choice buttons, consuming them with a typed reply, a hash-chained trace with tamper detection, and a kill switch that blocks the next call.
+
+```text
+header: demo / minimal bot | valid: true | 145/450 chars
+buttons: choice_1,choice_2
+buttons left after typed reply: 0
+second typed reply consumed: false
+trace intact: true
+trace tampered: false
+blocked after halt: ERR_KILL_SWITCH_HALTED aborted=true onHalt=1
+```
+
+### gate: safety primitives for multiple agents
+
+- The owner check is fail-closed. Without `SLACK_OWNER_ID`, nobody passes.
+- Consent is single-use. Buttons are consumed once, when a person picks one or answers in text, and cannot be reused on the same post (`renderUnbuttonedReply`, `autoUnbuttonOnReply`).
+- The trace is tamper-evident. `createTraceSink` writes append-only JSONL linked by a SHA-256 hash chain, and `verifyTrace` reports the position of the first changed entry.
+- The Stop button is a kill switch. `createKillSwitch` aborts an `AbortSignal` and blocks later actions, and the receiver wires it to the `agent_session_stopped` event.
+
 ## Packages
 
 | Package | Supported environment | What it does | Docs |
@@ -47,7 +93,7 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test` checks Slack payload construction, owner checks, Feature Lab, the Pulse daemon, extension structure, and Native Messaging framing.
+- `npm test` checks Slack payload construction, owner checks, Feature Lab, the Pulse daemon, extension structure, and Native Messaging framing. It also checks the public API (self-reference imports, blocked internal paths, hash chain, kill switch) and runs `examples/minimal-bot.mjs`.
 - `--dry-run` prints the Native Messaging host manifest and launchd plist without writing them.
 - There are no external npm dependencies, so you can run everything without `npm install`.
 
@@ -86,11 +132,12 @@ node daemon/server.mjs
 
 See [`pulse/README.en.md`](./pulse/README.en.md) and [`pulse/README.md`](./pulse/README.md) for details, including the local database read warning.
 
-## Roadmap (v1.1)
+## Roadmap
 
+- v1.1 added the selective `"exports"` map, `examples/minimal-bot.mjs`, the `gate` safety primitives, and four Slack upgrades (GET reads, automatic button removal on typed replies, the 450 character root limit, the unified first-line header).
 - Reintroduce experimental Lab plugins 01, 04, and 05 after live Slack workspace verification.
 - Evaluate a Letta bridge as a separate experimental feature.
-- v1 currently includes only three Lab plugins: `02-streaming-plan`, `03-block-kit-demo`, and `06-slash-commands`.
+- Only three Lab plugins ship today: `02-streaming-plan`, `03-block-kit-demo`, and `06-slash-commands`.
 
 ## License
 

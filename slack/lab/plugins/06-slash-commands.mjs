@@ -1,4 +1,5 @@
 // slash-commands: controls Feature Lab through /lab (with /routines as a compatibility alias).
+import { isValidResponseUrl } from "../../lib/gate.mjs";
 
 const log = (ctx, event, detail = "") => {
   if (typeof ctx?.log === "function") ctx.log(event, detail);
@@ -30,16 +31,8 @@ export function parseSlashText(text = "") {
   return { sub: (parts[0] || "").toLowerCase(), id: parts[1] || "", rest: parts.slice(1) };
 }
 
-// Slack slash command response URLs always live on hooks.slack.com. Anything
-// else means a forged or corrupted payload, so POSTing to it is refused.
-export function isValidResponseUrl(url) {
-  try {
-    const parsed = new URL(String(url || ""));
-    return parsed.protocol === "https:" && parsed.hostname === "hooks.slack.com";
-  } catch {
-    return false;
-  }
-}
+// The response_url allowlist lives in lib/gate.mjs so every entry point shares one implementation.
+export { isValidResponseUrl };
 
 export async function sendSlashResponse(payload, ctx, text) {
   if (payload?.response_url) {

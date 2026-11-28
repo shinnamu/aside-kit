@@ -33,6 +33,10 @@ npm run test:slack
 - `lib/slack-buttons.mjs`: long-running Socket Mode receiver. Routes buttons, DMs, slash commands, and modal submissions to a command hook or Feature Lab.
 - `lib/slack-unbutton.mjs`: removes a button block when the user replies in text instead.
 - `lib/slack-stream.mjs`: Slack streaming replies and structured stream chunk helpers.
+- `index.mjs`: curated umbrella export of the public primitives.
+- `lib/output.mjs`: pure output rules: `**owner / task**` header, 450 character root budget, `===THREAD===` splitting.
+- `lib/render.mjs`: pure Block Kit primitives for choice buttons and single-use button removal.
+- `lib/gate.mjs`: multiagent safety primitives: response URL allowlist, hash-chained trace, kill switch.
 - `lib/owner-check.mjs`: single owner-check implementation.
 - `lib/state-dir.mjs`: JavaScript state-directory contract, matching the Python implementation.
 - `lab/`: experimental Feature Lab registry and three plugins.
@@ -77,7 +81,11 @@ printf '1. Do it now\n2. Do it later\nRecommendation: option 2: safer.\n' \
   | ./scripts/slack-post.sh --dry-run C0123456789
 ```
 
-A line containing `===THREAD===` splits the body into a root post and thread replies. At most five replies are supported. When `REQUIRE_HEADER=1`, root posts must use the `owner/desk kind YYYY-MM-DD` first-line format. The default is no header check.
+A line containing `===THREAD===` splits the body into a root post and thread replies. At most five replies are supported.
+
+A root post is limited to 450 visible characters (`SLACK_POST_MAX_ROOT`, default 450; markdown link targets do not count). Over the limit, `slack-post.sh` exits with code 2 and tells you to split with `===THREAD===`. `--dry-run` runs the same check, and `SLACK_POST_ALLOW_LONG=1` skips it for one run.
+
+Start a root post with the line `**owner / task**` followed by a blank line, and end it with `All set.`, `Handed off.` or `Waiting on <target>.` as described in `prompt/slack-output-rules.md`. When `REQUIRE_HEADER=1`, root posts must start with the `**owner / task**` header (the older `owner/desk kind YYYY-MM-DD` shape is still accepted). The default is no header check.
 
 Setting `MENTION='manual approval needed'` mentions the `SLACK_OWNER_ID` user. If `SLACK_OWNER_ID` is missing, mention posts fail so missing notifications are easier to notice.
 
@@ -117,6 +125,8 @@ printf 'streaming body' | node lib/slack-stream.mjs D0123456789 1712345678.00010
 
 Messages that need actions buttons safely fall back to `chat.postMessage` instead of streaming. When imported as a module, `streamReply` and `streamStructuredChunks` are available directly.
 
+Read-only Web API methods (`conversations.replies`, `conversations.history`, `conversations.info`, `users.info`, `auth.test`) are sent as HTTP GET with query parameters. In a DM thread the CLI ends the stream with the `active` agent session status, and `SLACK_SESSION_TITLE` renames the session. `SLACK_OWNER_ID` is used as the stream recipient in a DM.
+
 ## Removing buttons
 
 ```bash
@@ -124,6 +134,33 @@ printf 'original body' | node lib/slack-unbutton.mjs C0123456789 1712345678.0001
 ```
 
 If stdin does not provide the original body, the tool looks for the cached body in the state directory. If no cache exists, it tries `conversations.history`.
+
+The receiver also does this by itself: when you type a reply in the thread of a post that still has buttons, `autoUnbuttonOnReply` removes the stale buttons once, leaves a note such as `Replied in text "..." at 13:55`, and moves the saved post to `posts/done/`.
+
+## Public primitives
+
+Outside code should import the curated subpaths, not the files behind them. `examples/minimal-bot.mjs` in the repository root exercises them offline.
+
+```js
+import { validateOutput, splitThread } from "aside-kit/slack/output";
+import { renderMessageBlocks, renderUnbuttonedReply } from "aside-kit/slack/render";
+import { GET_METHODS, setAgentStatus, streamReply } from "aside-kit/slack/stream";
+import { createKillSwitch, createTraceSink, verifyTrace } from "aside-kit/slack/gate";
+```
+
+- `output`: `parseHeader`, `formatHeader`, `parseClosing`, `validateOutput`, `splitThread`. `validateOutput` returns `{ ok, errors, warnings, length, max }`. The root budget is 450 visible characters (`SLACK_POST_MAX_ROOT` or `{ maxRoot }`), link targets do not count, `---` rules and dashes are errors, and an over-budget root points to `===THREAD===`. `splitThread` splits on `===THREAD===` and, with `{ autoSplit: true }`, cuts an over-budget root at paragraph boundaries.
+- `render`: `extractChoices` finds numbered lines above a `Recommendation: option N:` line. `renderChoiceButtons` and `renderMessageBlocks` build Block Kit. `renderUnbuttonedReply` strips the buttons once when a person answers in text; a second call changes nothing.
+- `stream`: `GET_METHODS` are `conversations.replies`, `conversations.history`, `conversations.info`, `users.info` and `auth.test`; `api()` sends them as HTTP GET with query parameters. `setAgentStatus` sets `processing`, `active`, `suspended` or `closed`, renames the session when `title` is given, and falls back to `assistant.threads.setStatus` when the session API is rejected. `streamReply({ sessionStatus: "active", title })` ends a stream in the active state.
+- `gate`: fail-closed owner checks, the `isValidResponseUrl` allowlist (`https://hooks.slack.com`), `boundUntrusted`, the hash-chained trace (`createTraceSink`, `verifyTrace`) and `createKillSwitch`. See the root README for the full list.
+- `receiver`: the Socket Mode receiver. It no longer adds an `eyes` reaction. Set `SLACK_AGENT_SESSIONS=1` to show progress through the agent session status instead of the assistant thread status.
+
+### Stop button
+
+The receiver listens for the `agent_session_stopped` event. It halts a kill switch, aborts any running `ON_ACTION_CMD` hook through its `AbortSignal`, and refuses every later button or DM action until the receiver restarts. Subscribe your Slack app to that event in its settings; the bundled manifests do not subscribe to it by default. If an actor is present on the event, it must be the owner.
+
+### Trace files
+
+`createTraceSink({ filePath })` appends one JSON line per entry with `seq`, `at`, `event`, `data`, `prevHash` and `hash`. Token-like strings are scrubbed before hashing. `verifyTrace(lines)` returns `{ ok, brokenAt }`. To also catch removal of the newest entries, keep `sink.head()` somewhere else and pass it as `{ anchor }`.
 
 ## State directory
 

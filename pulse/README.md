@@ -14,6 +14,7 @@ macOS + Aside Browser 전용입니다.
 - `daemon/`: `127.0.0.1:24719`에만 묶이는 loopback Node.js 데몬
 - `native-host/aside-pulse-host.mjs`: Node.js Native Messaging host이며 Xcode나 Swift 컴파일이 필요 없습니다.
 - `contracts/`: 공통 식별자, endpoint, 상태 파일, part catalog
+- `lib/contract.mjs`: 같은 계약을 코드로 옮긴 것이며 `aside-kit/pulse/contract`로 내놓습니다.
 - `install.sh`: Native Messaging manifest installer입니다. 설치 시점에 찾은 Node 실행 파일을 사용하는 작은 launcher를 만듭니다.
 
 요구 사항은 macOS, Node.js 18 이상, Aside Browser입니다. 외부 npm dependency가 없습니다.
@@ -111,6 +112,19 @@ node native-host/aside-pulse-host.mjs workmode sleep
 - `ASIDE_PULSE_NO_DAEMON=1`: Native host가 로컬 fallback만 사용하게 함
 - `ASIDE_PULSE_DIMMED_PATH`: 선택적 `dimmed.json` 경로 override
 - `ASIDE_WORKMODE_CMD`: 사용자 정의 Awake/Sleep 실행 파일
+
+## 다른 UI를 위한 1비트 계약
+
+신호는 정확히 1비트입니다. `lit`은 불리언이고, 각 모드(`aside_awake`, `agent_working`)에는 켜짐 또는 꺼짐 옵션이 하나씩 있습니다. 트레이 아이콘, 상태 표시줄, 웹 페이지도 Chrome 확장을 복사하지 않고 같은 신호를 보여 줄 수 있습니다. 읽는 쪽이 계약을 지키는지 확인해 보세요.
+
+```js
+import { loadContracts, validateSnapshot } from "aside-kit/pulse/contract";
+
+const snapshot = await (await fetch("http://127.0.0.1:24719/v1/snapshot", { headers: { authorization: `Bearer ${token}` } })).json();
+const { ok, errors } = validateSnapshot(snapshot, loadContracts());
+```
+
+`validateSnapshot`은 `GET /v1/snapshot` 본문을 `contracts/schema.md`, `contracts/parts.json`, `contracts/identity.json`과 대조합니다. `{ ok, errors: [{ path, message }] }`를 돌려주며 잘못된 snapshot에도 예외를 던지지 않습니다. `loadContracts()`는 두 JSON 파일을 읽습니다. `schema.md`의 예시 snapshot이 그대로 테스트 케이스라서 문서와 검증기가 조용히 어긋날 수 없습니다.
 
 ## 검증
 

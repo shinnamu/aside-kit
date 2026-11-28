@@ -4,37 +4,20 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveStateDir } from "./state-dir.mjs";
+import { buildUnbuttonBlocks, noteFor } from "./render.mjs";
+import { api } from "./slack-stream.mjs";
 
-const API = "https://slack.com/api/";
-
-export async function api(method, token, body) {
-  const response = await fetch(API + method, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify(body ?? {}),
-  });
-  return response.json();
-}
+// The shared transport (GET for read methods, POST otherwise) lives in slack-stream.mjs.
+export { api };
 
 export function defaultStateDir(env = process.env) {
   return resolveStateDir(env);
 }
 
-export function noteFor(said = "", now = new Date()) {
-  const pad = (number) => String(number).padStart(2, "0");
-  const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-  return said ? `Replied in text "${said.slice(0, 40)}" at ${time}` : `Replied in text at ${time}`;
-}
+// The pure block rebuilding lives in render.mjs; it is re-exported here for existing imports.
+export { buildUnbuttonBlocks, noteFor };
 
-export function buildUnbuttonBlocks(message, note) {
-  const content = (message.blocks || []).filter((block) => block.type !== "actions" && block.block_id !== "mention");
-  return [
-    ...(content.length ? content : [{ type: "markdown", text: message.text || "" }]),
-    { type: "context", elements: [{ type: "mrkdwn", text: note }] },
-  ];
-}
-
-export async function unbutton({ token, channel, ts, said = "", body = "", postsDir, api: apiFn = api }) {
+export async function unbutton({ token, channel, ts, said = "", body = "", postsDir, now = new Date(), api: apiFn = api }) {
   if (!token) throw new Error("unbutton: SLACK_BOT_TOKEN is required");
   if (!channel || !ts) throw new Error("unbutton: channel and ts are required");
   const posts = postsDir || path.join(defaultStateDir(), "posts");
@@ -54,7 +37,7 @@ export async function unbutton({ token, channel, ts, said = "", body = "", posts
   if (!message) return { ok: false, error: historyError || "message-not-found" };
   if (!text && !(message.blocks || []).some((block) => block.type === "actions")) return { ok: true, mode: "no-actions" };
 
-  const note = noteFor(said);
+  const note = noteFor(said, now);
   const blocks = buildUnbuttonBlocks(message, note);
   const update = await apiFn("chat.update", token, { channel, ts, text: message.text || note, blocks });
   if (!update?.ok) return { ok: false, error: update?.error || "chat.update failed" };

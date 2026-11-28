@@ -9,8 +9,13 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureStateDir, resolveStateDir } from "./state-dir.mjs";
 import { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId } from "./owner-check.mjs";
+import { GET_METHODS, api, setAgentStatus } from "./slack-stream.mjs";
+import { unbutton } from "./slack-unbutton.mjs";
+import { createKillSwitch, haltOnStop } from "./gate.mjs";
 
 export { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId };
+// One transport for the whole kit: GET for read methods, JSON POST for the rest (see slack-stream.mjs).
+export { GET_METHODS, api };
 
 export const API = "https://slack.com/api/";
 export const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
@@ -75,15 +80,6 @@ export const log = (event, detail = "") => {
   const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   console.log(`${stamp} ${event}${detail ? " " + scrub(detail) : ""}`);
 };
-
-export async function api(method, token, body) {
-  const response = await fetch(API + method, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify(body ?? {}),
-  });
-  return response.json();
-}
 
 // Return the frame header without consuming it. The 64-bit extended length branch is
 // checked before conversion so an oversized frame cannot allocate or stall the process.
@@ -407,7 +403,7 @@ export async function runActionHook(event, deps = {}) {
       resolve(result);
     };
     try {
-      child = spawnFn(argv[0], argv.slice(1), { stdio: ["pipe", "ignore", "ignore"] });
+      child = spawnFn(argv[0], argv.slice(1), { stdio: ["pipe", "ignore", "ignore"], ...(deps.signal ? { signal: deps.signal } : {}) });
     } catch (error) {
       resolve({ ran: false, error: error.message });
       return;
@@ -424,7 +420,12 @@ export async function runActionHook(event, deps = {}) {
 }
 
 export async function dispatchActionEvent(event, deps = {}) {
-  const result = await runActionHook(event, deps);
+  const killSwitch = deps.killSwitch ?? getKillSwitch();
+  if (killSwitch.isHalted()) {
+    deps.logFn?.("halted", `${event.kind} ${event.channel || ""} ${event.ts || ""} blocked by kill switch`);
+    return { route: "halted", ran: false, reason: "kill-switch" };
+  }
+  const result = await runActionHook(event, { ...deps, signal: deps.signal ?? killSwitch.signal });
   if (result.ran && result.code === 0) return { route: "hook", ...result };
   if (deps.holdable !== false) {
     hold(event);
@@ -445,6 +446,66 @@ export async function setThreadStatus(apiFn, token, channel, thread, status, log
     logFn("error", `assistant.threads.setStatus ${String(error?.message || error).split("\n")[0]}`);
     return false;
   }
+}
+
+// SLACK_AGENT_SESSIONS=1 uses the agent session API (processing/active/suspended/closed, rename).
+// Otherwise the assistant thread status is used. Failures never throw.
+export const agentSessionsEnabled = (env = process.env) => env.SLACK_AGENT_SESSIONS === "1";
+
+export async function markProcessing({ token, channel, thread, kind = "dm", title = "", env = process.env, apiFn = api, logFn = log }) {
+  if (agentSessionsEnabled(env)) {
+    return setAgentStatus({ token, channel, thread, status: "processing", title, api: apiFn, log: logFn });
+  }
+  return { ok: await setThreadStatus(apiFn, token, channel, thread, statusTextFor(kind), logFn), mode: "assistant.threads" };
+}
+
+// A human answered a button post by typing in its thread: strip the stale buttons once, and move
+// the saved post to done/ so a later reply finds nothing to change.
+export async function autoUnbuttonOnReply({ channel, thread, text = "", stateDir = defaultStateDir(), apiFn = api, token, logFn = log, now = new Date() } = {}) {
+  if (!channel || !thread) return { cleared: false, reason: "missing-target" };
+  const posts = path.join(stateDir, "posts");
+  if (!existsSync(path.join(posts, `${channel}_${thread}.md`))) return { cleared: false, reason: "no-open-post" };
+  if (!token) return { cleared: false, reason: "missing-token" };
+  try {
+    const said = String(text).replace(/\s+/g, " ").trim();
+    const result = await unbutton({ token, channel, ts: thread, said, postsDir: posts, now, api: apiFn });
+    if (!result.ok) {
+      logFn("error", `auto-unbutton ${result.error}`);
+      return { cleared: false, reason: result.error };
+    }
+    if (result.mode === "updated") logFn("unbutton", `${channel} ${thread}`);
+    return { cleared: result.mode === "updated", mode: result.mode, note: result.note };
+  } catch (error) {
+    logFn("error", `auto-unbutton ${String(error?.message || error).split("\n")[0]}`);
+    return { cleared: false, reason: "exception" };
+  }
+}
+
+// Kill switch: the Stop button (agent_session_stopped) halts in-flight hooks and blocks every later action
+// until the receiver restarts or a fresh switch is bound.
+let boundKillSwitch = null;
+
+export function bindKillSwitch(killSwitch) {
+  boundKillSwitch = killSwitch;
+  return killSwitch;
+}
+
+export function getKillSwitch() {
+  if (!boundKillSwitch) boundKillSwitch = createKillSwitch({ onHalt: (state) => log("halt", state.reason) });
+  return boundKillSwitch;
+}
+
+export async function onAgentSessionStopped(event, { killSwitch = getKillSwitch(), logFn = log } = {}) {
+  const user = actorId(event);
+  // Stopping is the safe direction, so an event without an actor is accepted (the socket envelope is
+  // already authenticated by Slack). When an actor is present it must be the owner.
+  if (user && !isOwner(user)) {
+    logFn("ignore", `agent_session_stopped from ${user} (not owner)`);
+    return { halted: false };
+  }
+  const result = haltOnStop(killSwitch, event);
+  if (result.halted) logFn("halt", `agent_session_stopped ${result.state.meta.channel} ${result.state.meta.thread}`);
+  return result;
 }
 
 export function buildClosedBlocks(message, label, now = new Date()) {
@@ -527,7 +588,7 @@ export async function onBlockActions(payload) {
   const bot = process.env.SLACK_BOT_TOKEN || "";
   if (!bot) return log("error", "SLACK_BOT_TOKEN missing");
 
-  if (channel.startsWith("D")) void setThreadStatus(api, bot, channel, thread, statusTextFor("button"));
+  if (channel.startsWith("D")) void markProcessing({ token: bot, channel, thread, kind: "button" });
   const event = {
     kind: "button",
     channel,
@@ -539,6 +600,7 @@ export async function onBlockActions(payload) {
     prompt: buildButtonPrompt({ channel, ts, thread, label, text: message.text || "" }),
   };
   const routed = await dispatchActionEvent(event);
+  if (routed.route === "halted") return log("halted", `${channel} ${thread} "${label}"`);
   log(routed.route === "hook" ? "hook" : "held", `${channel} ${thread} "${label}"`);
 
   const blocks = buildClosedBlocks(message, label);
@@ -581,7 +643,12 @@ export async function onDirectMessage(event) {
   pruneHandledEntries(handled);
   const bot = process.env.SLACK_BOT_TOKEN || "";
   if (!bot) return log("error", "SLACK_BOT_TOKEN missing");
-  void setThreadStatus(api, bot, channel, thread, statusTextFor("dm"));
+  void markProcessing({ token: bot, channel, thread, kind: "dm" });
+  // A typed reply in the thread of a button post consumes those buttons.
+  if (event.thread_ts) {
+    void autoUnbuttonOnReply({ channel, thread: event.thread_ts, text: event.text || "", apiFn: api, token: bot })
+      .catch((error) => log("error", `auto-unbutton ${error.message}`));
+  }
 
   let parent = "";
   if (event.thread_ts) {
@@ -601,9 +668,7 @@ export async function onDirectMessage(event) {
     prompt: buildDmPrompt({ channel, ts, thread, text: event.text || "", files, parent }),
   };
   const routed = await dispatchActionEvent(actionEvent);
-  log(routed.route === "hook" ? "hook" : "held", `dm ${channel} ${ts}`);
-  const reaction = await api("reactions.add", bot, { channel, timestamp: ts, name: "eyes" });
-  if (!reaction.ok) log("error", `reactions.add ${reaction.error}`);
+  log(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `dm ${channel} ${ts}`);
 }
 
 export async function onHomeOpened(event) {
@@ -679,6 +744,8 @@ function connect() {
         onSlashCommand(envelope.payload).catch((error) => log("error", `slash ${error.message}`));
       } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "app_home_opened") {
         onHomeOpened(envelope.payload.event).catch((error) => log("error", `home ${error.message}`));
+      } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "agent_session_stopped") {
+        onAgentSessionStopped(envelope.payload.event).catch((error) => log("error", `stop ${error.message}`));
       } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "message") {
         onDirectMessage(envelope.payload.event).catch((error) => log("error", `dm ${error.message}`));
       } else if (envelope.type === "events_api" && envelope.payload?.event?.type === "assistant_thread_started") {
