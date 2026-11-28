@@ -39,14 +39,14 @@ The state directory is created with mode `0700`. State, token, PID, and JSON fil
 
 The only signal modes are:
 
-- `aside_awake` — lit when the Mac is being kept awake and the Aside app is running.
-- `agent_working` — lit when at least one active local worker is measured.
+- `aside_awake`: lit when the Mac is being kept awake and the Aside app is running.
+- `agent_working`: lit when at least one active local worker is measured.
 
 The part catalog in `contracts/parts.json` contains exactly:
 
-- `aside-pulse` — local 1-bit signal and control API.
-- `awake` — Awake/Sleep control.
-- `aside` — local Aside process observation.
+- `aside-pulse`: local 1-bit signal and control API.
+- `awake`: Awake/Sleep control.
+- `aside`: local Aside process observation.
 
 ## 3. Authentication
 

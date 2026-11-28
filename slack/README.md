@@ -127,7 +127,7 @@ printf '스트리밍 본문' | node lib/slack-stream.mjs D0123456789 1712345678.
 
 스트림은 스레드 전용입니다. `<thread_ts>` 없이 부르면 CLI는 종료 코드 2로, `streamReply`는 `ERR_THREAD_REQUIRED`로 멈춥니다. 최상위 글은 450자 규칙을 거쳐야 하기 때문입니다. `halted.json`이 있으면 CLI는 종료 코드 3으로 끝납니다.
 
-actions 버튼이 필요한 메시지는 스트리밍 대신 `chat.postMessage`로 안전하게 폴백합니다. 모듈로 import하면 `streamReply`와 `streamStructuredChunks`를 직접 사용할 수 있습니다.
+actions 버튼이 필요한 메시지는 스트리밍 대신 `chat.postMessage`로 안전하게 폴백합니다. 공개 경로 `aside-kit/slack/stream`을 import하면 `streamReply`와 `setAgentStatus`를 직접 사용할 수 있습니다.
 
 읽기 전용 Web API 메서드(`conversations.replies`, `conversations.history`, `conversations.info`, `users.info`, `auth.test`)는 쿼리 매개변수가 있는 HTTP GET으로 보냅니다. DM 스레드에서 CLI는 스트림을 `active` agent session 상태로 끝내고, `SLACK_SESSION_TITLE`이 있으면 세션 이름을 바꿉니다. DM에서는 `SLACK_OWNER_ID`가 스트림 수신자로 쓰입니다.
 

@@ -308,14 +308,38 @@ def request_json(method, token, payload):
         return {"ok": False, "error": "non_json_response", "raw": raw[:500]}
 
 
+def split_thread_parts(raw_body):
+    sections = []
+    current = []
+    in_fence = False
+    split_seen = False
+    for line in raw_body.replace("\r\n", "\n").split("\n"):
+        if re.match(r"^\s*```", line):
+            in_fence = not in_fence
+            current.append(line)
+            continue
+        if not in_fence and re.match(r"^[ \t]*===THREAD===[ \t]*$", line):
+            split_seen = True
+            sections.append("\n".join(current))
+            current = []
+            continue
+        current.append(line)
+    sections.append("\n".join(current))
+    return split_seen, [part.strip() for part in sections if part.strip()]
+
+
 def run_hook(command, detail):
     if not command or not command.strip():
         return
+    env = dict(os.environ)
+    for key in ("SLACK_APP_TOKEN", "TRACE_KEY", "SLACK_TRACE_KEY"):
+        env.pop(key, None)
     try:
         subprocess.run(
             ["bash", "-c", command],
             input=json.dumps(detail, ensure_ascii=False),
             text=True,
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -368,8 +392,9 @@ def post_command(argv):
     thread = positional[1] if len(positional) > 1 else ""
     raw_body = sys.stdin.read()
 
-    if not thread and THREAD_SPLIT_RE.search(raw_body):
-        parts = [part.strip() for part in THREAD_SPLIT_RE.split(raw_body) if part.strip()]
+    split_seen, split_parts = (split_thread_parts(raw_body) if not thread else (False, []))
+    if not thread and split_seen:
+        parts = split_parts
         if not parts:
             fail(tool, "message body is empty")
         if len(parts) - 1 > MAX_REPLIES:

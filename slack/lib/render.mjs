@@ -7,6 +7,11 @@ import { isAskId } from "./asks.mjs";
 import { isComposedMessage } from "./output.mjs";
 
 const LABEL_MAX = 75;
+const truncatePoints = (value, max, ellipsis = false) => {
+  const chars = [...String(value ?? "")];
+  if (chars.length <= max) return String(value ?? "");
+  return ellipsis ? `${chars.slice(0, max - 1).join("")}…` : chars.slice(0, max).join("");
+};
 
 // Build the Slack `actions` block. The recommended choice gets the primary style.
 // `blockId` carries the ask id ("choices:<id>") so a click says which ask it answers.
@@ -20,8 +25,8 @@ export function renderChoiceButtons(choices, recommended = null, blockId = "choi
       const button = {
         type: "button",
         action_id: `choice_${number}`,
-        text: { type: "plain_text", text: label.length <= LABEL_MAX ? label : `${label.slice(0, LABEL_MAX - 1)}…` },
-        value: label.slice(0, 2000),
+        text: { type: "plain_text", text: truncatePoints(label, LABEL_MAX, true) },
+        value: truncatePoints(label, 2000),
       };
       if (number === recommended) button.style = "primary";
       return button;
@@ -51,12 +56,12 @@ const anchorSuffix = (anchor) => (anchor ? ` · trace ${anchor}` : "");
 
 // Context lines for a closed message. `anchor` is the first 12 hex characters of the trace head.
 export function selectedNote(label = "", now = new Date(), anchor = "") {
-  return `Selected "${String(label).slice(0, 60)}" at ${clock(now)}${anchorSuffix(anchor)}`;
+  return `Selected "${truncatePoints(label, 60)}" at ${clock(now)}${anchorSuffix(anchor)}`;
 }
 
 export function noteFor(said = "", now = new Date(), anchor = "") {
   const text = String(said);
-  return `${text ? `Replied in text "${text.slice(0, 40)}"` : "Replied in text"} at ${clock(now)}${anchorSuffix(anchor)}`;
+  return `${text ? `Replied in text "${truncatePoints(text, 40)}"` : "Replied in text"} at ${clock(now)}${anchorSuffix(anchor)}`;
 }
 
 // The single closed-state renderer: keep the content, drop the buttons and the mention line, add one

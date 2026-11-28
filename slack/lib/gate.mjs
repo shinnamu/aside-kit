@@ -41,7 +41,7 @@ export function boundUntrusted(value, { maxChars = 2000 } = {}) {
 
 // Bot, user and app-level Slack tokens, and the secret path of interactivity and command webhooks.
 const TOKEN_LIKE = /x(?:ox[a-z]|app)-[\w-]+/g;
-const HOOK_URL = /hooks\.slack\.com\/(actions|commands)\/[^\s"'<>)\\]*/g;
+const HOOK_URL = /hooks\.slack\.com\/(actions|commands|services)\/[^\s"'<>)\\]*/g;
 
 export function scrubText(value) {
   return String(value).replace(HOOK_URL, "hooks.slack.com/$1/...").replace(TOKEN_LIKE, "xox...");

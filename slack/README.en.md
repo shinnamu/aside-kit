@@ -127,7 +127,7 @@ printf 'streaming body' | node lib/slack-stream.mjs D0123456789 1712345678.00010
 
 Streaming is thread-only. Without a `<thread_ts>` the CLI exits with code 2 and `streamReply` stops with `ERR_THREAD_REQUIRED`, because a root post must go through the 450 character rule. While `halted.json` exists the CLI exits with code 3.
 
-Messages that need actions buttons safely fall back to `chat.postMessage` instead of streaming. When imported as a module, `streamReply` and `streamStructuredChunks` are available directly.
+Messages that need actions buttons safely fall back to `chat.postMessage` instead of streaming. Importing `aside-kit/slack/stream` exposes `streamReply` and `setAgentStatus` directly.
 
 Read-only Web API methods (`conversations.replies`, `conversations.history`, `conversations.info`, `users.info`, `auth.test`) are sent as HTTP GET with query parameters. In a DM thread the CLI ends the stream with the `active` agent session status, and `SLACK_SESSION_TITLE` renames the session. `SLACK_OWNER_ID` is used as the stream recipient in a DM.
 

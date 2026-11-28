@@ -306,6 +306,41 @@
         "code": "too_few_choices",
         "message": "at least two numbered lines"
       }
+    },
+    {
+      "name": "F1: thread marker inside a fenced code block does not split",
+      "text": "**demo / code fence**\n\nExample:\n```\n===THREAD===\n```\n\nAll set.",
+      "options": {
+        "requireHeader": true,
+        "requireClosing": true
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "F2: single emoji task is 1 code point and fails header minimum",
+      "text": "**demo / 🚀**\n\nHello.\n\nAll set.",
+      "options": {
+        "requireHeader": true,
+        "requireClosing": true
+      },
+      "expect": {
+        "ok": false,
+        "code": "missing_header",
+        "message": "first line must be **owner / task**"
+      }
+    },
+    {
+      "name": "F2: 40 code point task starting with emoji passes header maximum",
+      "text": "**demo / 🚀aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa**\n\nHello.\n\nAll set.",
+      "options": {
+        "requireHeader": true,
+        "requireClosing": true
+      },
+      "expect": {
+        "ok": true
+      }
     }
   ]
 }

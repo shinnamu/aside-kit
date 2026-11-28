@@ -123,7 +123,7 @@ test("streamReply without sessionStatus never touches session APIs, and rejects 
 
 test("S7: streamReply is thread-only, so streaming cannot bypass the 450 character root rule", async () => {
   const { calls, fn } = mockApi();
-  for (const thread of [undefined, "", null]) {
+  for (const thread of [undefined, "", "   ", null]) {
     await assert.rejects(streamReply({ token: "T", channel: "D1", thread, chunks: ["root post"], api: fn }), (error) => error.code === "ERR_THREAD_REQUIRED" && /thread is required/.test(error.message));
   }
   await assert.rejects(streamReply({ token: "T", channel: "D1", chunks: "x", blocks: [{ type: "actions", elements: [] }], api: fn }), (error) => error.code === "ERR_THREAD_REQUIRED");

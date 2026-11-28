@@ -17,9 +17,10 @@ export const OUTPUT_LIMITS = Object.freeze({
 
 export const THREAD_MARKER = "===THREAD===";
 
-const MARKER_LINE = /^[ \t]*===THREAD===[ \t]*$/m;
+const MARKER_SINGLE_LINE = /^[ \t]*===THREAD===[ \t]*$/;
+const FENCE_LINE = /^\s*```/;
 const MARKDOWN_LINK = /\[([^\]]*)\]\([^)]*\)/g;
-const HEADER_LINE = /^\*\*([a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?)\s+\/\s+([^*\n]{2,40})\*\*$/;
+const HEADER_LINE = /^\*\*([a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?)\s+\/\s+([^*\n]+)\*\*$/u;
 const HEADER_SHAPED = /^\*\*[^*\n]+\s\/\s[^*\n]+\*\*$/;
 const OWNER_SHAPE = /^[a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?$/;
 const CODE_SPANS = /```[\s\S]*?```|`[^`]*`/g;
@@ -58,7 +59,8 @@ export function parseHeader(text) {
   if (!match) return null;
   const owner = match[1];
   const task = match[2].replace(/\s+/g, " ").trim();
-  if (task.length < OUTPUT_LIMITS.TASK_MIN_CHARS || task.length > OUTPUT_LIMITS.TASK_MAX_CHARS) return null;
+  const taskLen = codePoints(task).length;
+  if (taskLen < OUTPUT_LIMITS.TASK_MIN_CHARS || taskLen > OUTPUT_LIMITS.TASK_MAX_CHARS) return null;
   const rest = lines.slice(index + 1);
   const next = rest.find((line) => line.trim().length > 0);
   const blankAfter = next === undefined || rest[0].trim() === "";
@@ -70,7 +72,8 @@ export function formatHeader(owner, task) {
   const cleanOwner = String(owner ?? "").trim();
   const cleanTask = String(task ?? "").replace(/\s+/g, " ").trim();
   if (!OWNER_SHAPE.test(cleanOwner)) throw new TypeError("formatHeader: owner must be lowercase letters, digits, . _ - and at most one /");
-  if (cleanTask.length < OUTPUT_LIMITS.TASK_MIN_CHARS || cleanTask.length > OUTPUT_LIMITS.TASK_MAX_CHARS || cleanTask.includes("*")) {
+  const cleanTaskLen = codePoints(cleanTask).length;
+  if (cleanTaskLen < OUTPUT_LIMITS.TASK_MIN_CHARS || cleanTaskLen > OUTPUT_LIMITS.TASK_MAX_CHARS || cleanTask.includes("*")) {
     throw new TypeError("formatHeader: task must be 2 to 40 characters without asterisks");
   }
   return `**${cleanOwner} / ${cleanTask}**\n\n`;
@@ -125,12 +128,36 @@ export function extractChoices(text) {
   return { choices: found, recommended };
 }
 
-// Split a body into a root post and thread replies. Only an explicit `===THREAD===` line splits.
+function splitOutsideFences(raw) {
+  const sections = [];
+  let current = [];
+  let inFence = false;
+  let splitSeen = false;
+  for (const line of raw.split("\n")) {
+    if (FENCE_LINE.test(line)) {
+      inFence = !inFence;
+      current.push(line);
+      continue;
+    }
+    if (!inFence && MARKER_SINGLE_LINE.test(line)) {
+      splitSeen = true;
+      sections.push(current.join("\n"));
+      current = [];
+      continue;
+    }
+    current.push(line);
+  }
+  sections.push(current.join("\n"));
+  return { splitSeen, parts: sections.map((part) => part.trim()).filter(Boolean) };
+}
+
+// Split a body into a root post and thread replies. Only an explicit `===THREAD===` line outside code fences splits.
 export function splitThread(text) {
   const raw = toText(text).trim();
   if (!raw) return { root: "", replies: [] };
-  if (!MARKER_LINE.test(raw)) return { root: raw, replies: [] };
-  const [root = "", ...replies] = raw.split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+  const { splitSeen, parts } = splitOutsideFences(raw);
+  if (!splitSeen) return { root: raw, replies: [] };
+  const [root = "", ...replies] = parts;
   if (replies.length > OUTPUT_LIMITS.MAX_REPLIES) {
     throw fail("too_many_replies", `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies`, RangeError);
   }
@@ -209,8 +236,8 @@ export function validateOutput(text, options = {}) {
   let root;
   let replies = [];
   const seed = [];
-  if (MARKER_LINE.test(raw)) {
-    const parts = raw.split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+  const { splitSeen, parts } = splitOutsideFences(raw);
+  if (splitSeen) {
     [root = "", ...replies] = parts;
     if (replies.length > OUTPUT_LIMITS.MAX_REPLIES) {
       seed.push({ code: "too_many_replies", message: `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies` });
@@ -258,9 +285,9 @@ export function composeMessage(input) {
   const { owner, task, body, choices, recommended, reason, closing, thread, requireHeader = true, requireClosing = true } = input;
 
   if (typeof body !== "string" || !body.trim()) throw fail("empty", "message body is empty", RangeError);
-  const pieces = toText(body).split(MARKER_LINE).map((part) => part.trim()).filter(Boolean);
+  const pieces = splitOutsideFences(toText(body)).parts;
   const [rootBody = "", ...bodyReplies] = pieces;
-  const threadReplies = asList(thread, "thread").flatMap((item) => toText(item).split(MARKER_LINE).map((part) => part.trim()).filter(Boolean));
+  const threadReplies = asList(thread, "thread").flatMap((item) => splitOutsideFences(toText(item)).parts);
   const replyBodies = [...bodyReplies, ...threadReplies];
   if (replyBodies.length > OUTPUT_LIMITS.MAX_REPLIES) {
     throw fail("too_many_replies", `a thread post can contain at most ${OUTPUT_LIMITS.MAX_REPLIES} replies`, RangeError);
