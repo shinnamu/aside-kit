@@ -24,6 +24,7 @@ npm run test:slack
 
 - `slack-app-manifest.yaml`: 최소 기본 Slack 앱 manifest입니다. Socket Mode, Agent view, DM 이벤트, 버튼 Interactivity를 켭니다.
 - `slack-app-manifest.lab.yaml`: 기본 manifest에 `/lab`, `/routines` slash command를 추가한 실험용 Feature Lab manifest입니다.
+- `manifests/`: 역할별로 나눈 4개 앱(`agent.yaml`, `browser.yaml`, `routines.yaml`, `pulse.yaml`)의 최소 권한 Slack manifest입니다.
 - `prompt/slack-output-rules.ko.md`: 한국어 Slack 출력 규격입니다.
 - `prompt/slack-output-rules.md`: 영어 Slack 출력 규격입니다.
 - `scripts/slack-post.sh`: 표준 입력 본문을 Slack 글로 올립니다. `--dry-run`으로 네트워크 없이 payload를 확인할 수 있습니다.
@@ -57,6 +58,17 @@ set -a; . ./.env; set +a
 ```
 
 토큰은 파일이나 명령행 인자에 직접 넣지 말고 환경변수로 전달해 주세요. 이 패키지는 OS 키체인을 읽지 않습니다.
+
+### 4개 앱 분리 manifest와 아이콘
+
+단일 앱 대신 역할별로 4개 앱을 나누어 쓸 때는 `slack/manifests/`의 최소 권한 manifest와 저장소 루트 `assets/icons/`의 SVG 아이콘을 짝지어 사용합니다.
+
+| 앱 | Manifest | 아이콘 (`../assets/icons/`) | 역할 요약 |
+| --- | --- | --- | --- |
+| Agent | `manifests/agent.yaml` | `agent.svg` | 일반/복합 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
+| Browser | `manifests/browser.yaml` | `browser.svg` | URL/탭/캡처 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
+| Routines | `manifests/routines.yaml` | `routines.svg` | 정기 보고 DM, App Home 루틴 목록, `/routines` slash command |
+| Pulse | `manifests/pulse.yaml` | `pulse.svg` | 1-bit 신호 전용 App Home(`messages_tab_enabled: false`, `app_home_opened`만 구독) |
 
 ## 소유자 검사는 fail-closed입니다
 

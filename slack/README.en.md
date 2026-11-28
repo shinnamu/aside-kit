@@ -24,6 +24,7 @@ npm run test:slack
 
 - `slack-app-manifest.yaml`: minimal base Slack app manifest. Enables Socket Mode, Agent view, DM events, and button interactivity.
 - `slack-app-manifest.lab.yaml`: experimental Feature Lab manifest that adds the `/lab` and `/routines` slash commands to the base manifest.
+- `manifests/`: minimal-scope Slack manifests split across four role apps (`agent.yaml`, `browser.yaml`, `routines.yaml`, `pulse.yaml`).
 - `prompt/slack-output-rules.ko.md`: Korean Slack output rules.
 - `prompt/slack-output-rules.md`: English Slack output rules.
 - `scripts/slack-post.sh`: posts a stdin body to Slack. `--dry-run` prints the payload without network access.
@@ -57,6 +58,17 @@ set -a; . ./.env; set +a
 ```
 
 Pass tokens through environment variables rather than files or command-line arguments. This package does not read OS keychains.
+
+### 4-app split manifests and icons
+
+When splitting the control room into four focused Slack apps instead of one, pair the minimal-scope manifests under `slack/manifests/` with the matching SVG icons in `assets/icons/`.
+
+| App | Manifest | Icon (`../assets/icons/`) | Role summary |
+| --- | --- | --- | --- |
+| Agent | `manifests/agent.yaml` | `agent.svg` | General and complex DM, Agent Sessions, `agent_session_stopped`, interactivity |
+| Browser | `manifests/browser.yaml` | `browser.svg` | URL, tab, and capture DM, Agent Sessions, `agent_session_stopped`, interactivity |
+| Routines | `manifests/routines.yaml` | `routines.svg` | Periodic DM reports, App Home routine list, `/routines` slash command |
+| Pulse | `manifests/pulse.yaml` | `pulse.svg` | 1-bit signal App Home only (`messages_tab_enabled: false`, `app_home_opened` only) |
 
 ## Owner checks are fail-closed
 

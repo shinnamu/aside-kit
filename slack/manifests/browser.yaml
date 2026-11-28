@@ -1,0 +1,41 @@
+_metadata:
+  major_version: 2
+  minor_version: 1
+display_information:
+  name: aside-browser
+  description: URL, tab, and web capture DM agent.
+  long_description: aside-browser receives URLs, tab requests, and web capture tasks over Slack DM with Agent Sessions, streaming replies, and interactive button choices.
+  background_color: "#090B0C"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  agent_view:
+    agent_description: A personal browser agent for URLs, open tabs, and web page captures over Slack DM.
+    suggested_prompts:
+      - title: Capture a link
+        message: Open and summarize the URL I am about to send.
+      - title: Check open tabs
+        message: List the tabs currently tracked in this browser session.
+  bot_user:
+    display_name: Browser
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - assistant:write
+      - chat:write
+      - im:history
+      - reactions:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - agent_session_stopped
+      - assistant_thread_started
+      - message.im
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

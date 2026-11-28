@@ -1,0 +1,29 @@
+_metadata:
+  major_version: 2
+  minor_version: 1
+display_information:
+  name: aside-pulse
+  description: 1-bit signal App Home for sessions, waiting items, and quota.
+  long_description: aside-pulse renders a read-only 1-bit status signal in Slack App Home showing active sessions, waiting items, and quota without DM messaging.
+  background_color: "#090B0C"
+features:
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: false
+    messages_tab_read_only_enabled: true
+  bot_user:
+    display_name: Pulse
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_home_opened
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false
