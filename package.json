@@ -1,0 +1,21 @@
+{
+  "name": "aside-kit",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shinnamu/aside-kit.git"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "npm run test:slack && npm run test:pulse",
+    "test:slack": "node --test slack/tests/*.test.mjs slack/test.mjs",
+    "test:pulse": "node pulse/test.mjs",
+    "check:privacy": "node tools/privacy-gate.mjs",
+    "check:syntax": "node tools/check-syntax.mjs"
+  }
+}

@@ -1,0 +1,52 @@
+_metadata:
+  major_version: 2
+  minor_version: 1
+display_information:
+  name: aside-kit-slack
+  description: Personal Slack control-room connector.
+  long_description: aside-kit-slack is a small dependency-free control-room connector for one Slack workspace. It posts markdown-shaped messages, turns numbered choices into buttons, receives Socket Mode events, streams replies, and forwards user actions to a local command hook.
+  background_color: "#243447"
+features:
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  agent_view:
+    agent_description: A personal control-room agent that receives Slack messages and button choices, then hands them to a local command hook.
+    suggested_prompts:
+      - title: What can you do?
+        message: Tell me which local command hook is connected to this app.
+      - title: Check status
+        message: Check the current connection state and recent errors.
+  slash_commands:
+    - command: /lab
+      description: Inspect and control experimental Slack Feature Lab plugins.
+      usage_hint: "[ls|status|on <id>|off <id>|panel|demo <id>]"
+      should_escape: false
+    - command: /routines
+      description: Compatibility alias for /lab.
+      usage_hint: "[ls|status|on <id>|off <id>|panel|demo <id>]"
+      should_escape: false
+  bot_user:
+    display_name: aside-kit-slack
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - assistant:write
+      - chat:write
+      - chat:write.customize
+      - chat:write.public
+      - commands
+      - im:history
+      - reactions:write
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_home_opened
+      - message.im
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

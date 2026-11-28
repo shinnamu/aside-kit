@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  slack-and-privacy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: JavaScript syntax
+        run: git ls-files '*.js' '*.mjs' | xargs -n 1 node --check
+      - name: Shell syntax
+        run: git ls-files '*.sh' | xargs -n 1 bash -n
+      - name: Python syntax
+        run: git ls-files '*.py' | xargs -r python3 -m py_compile
+      - name: Syntax gate
+        run: npm run check:syntax
+      - name: Slack tests
+        run: npm run test:slack
+      - name: Privacy gate
+        run: npm run check:privacy
+
+  pulse-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pulse tests
+        run: npm run test:pulse
+      - name: Pulse install dry-run
+        run: pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
