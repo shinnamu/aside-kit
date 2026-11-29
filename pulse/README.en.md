@@ -17,7 +17,7 @@ This package is an unofficial community kit. It is not created or supported by t
 - `lib/contract.mjs`: the same contract as code, exported as `aside-kit/pulse/contract`
 - `install.sh`: Native Messaging manifest installer. It creates a small launcher using the exact Node executable found at install time.
 
-Requirements: macOS, Node.js 18 or newer, and Aside Browser. There are no external npm dependencies.
+Requirements: macOS, Node.js 20 or newer, and Aside Browser. There are no external npm dependencies.
 
 ## Run the 1-minute verification before installing
 

@@ -17,7 +17,7 @@ macOS + Aside Browser 전용입니다.
 - `lib/contract.mjs`: 같은 계약을 코드로 옮긴 것이며 `aside-kit/pulse/contract`로 내놓습니다.
 - `install.sh`: Native Messaging manifest installer입니다. 설치 시점에 찾은 Node 실행 파일을 사용하는 작은 launcher를 만듭니다.
 
-요구 사항은 macOS, Node.js 18 이상, Aside Browser입니다. 외부 npm dependency가 없습니다.
+요구 사항은 macOS, Node.js 20 이상, Aside Browser입니다. 외부 npm dependency가 없습니다.
 
 ## 설치 전 1분 검증
 

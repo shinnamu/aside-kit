@@ -80,26 +80,22 @@ test("closed notes carry the 12 character trace anchor when given one", () => {
   assert.equal(selectedNote("1. Apply", when), 'Selected "1. Apply" at 03:04');
 });
 
-// String.prototype.isWellFormed needs Node 20; this keeps the check running on Node 18.
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-const wellFormed = (text) => !LONE_SURROGATE.test(text);
-
 test("F3: renderChoiceButtons and closed notes truncate by Unicode code points without splitting surrogate pairs", () => {
   const exact75 = composeMessage({ owner: "demo", task: "btn", body: "Pick.", choices: [`${"a".repeat(70)}🚀z`, "b"], recommended: 1, closing: "Waiting on you." });
   const btn75 = renderMessage(exact75).blocks[1].elements[0].text.text;
-  assert.equal(wellFormed(btn75), true);
+  assert.equal(btn75.isWellFormed(), true);
   assert.equal([...btn75].length, 75);
   assert.equal(btn75.endsWith("🚀z"), true);
 
   const overEmoji = composeMessage({ owner: "demo", task: "btn", body: "Pick.", choices: [`${"a".repeat(70)}🚀zz`, `${"a".repeat(71)}🚀z`], recommended: 1, closing: "Waiting on you." });
   const [btnA, btnB] = renderMessage(overEmoji).blocks[1].elements.map((el) => el.text.text);
-  assert.equal(wellFormed(btnA), true);
+  assert.equal(btnA.isWellFormed(), true);
   assert.equal([...btnA].length, 75);
   assert.equal(btnA.endsWith("🚀…"), true);
-  assert.equal(wellFormed(btnB), true);
+  assert.equal(btnB.isWellFormed(), true);
   assert.equal([...btnB].length, 75);
   assert.equal(btnB.endsWith("a…"), true);
 
-  assert.equal(wellFormed(selectedNote(`${"a".repeat(59)}🚀z`, new Date(2026, 0, 2, 3, 4))), true);
-  assert.equal(wellFormed(noteFor(`${"a".repeat(39)}🚀z`, new Date(2026, 0, 2, 3, 4))), true);
+  assert.equal(selectedNote(`${"a".repeat(59)}🚀z`, new Date(2026, 0, 2, 3, 4)).isWellFormed(), true);
+  assert.equal(noteFor(`${"a".repeat(39)}🚀z`, new Date(2026, 0, 2, 3, 4)).isWellFormed(), true);
 });

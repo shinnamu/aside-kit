@@ -10,7 +10,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "exports": {
     "./slack/output": "./slack/output.mjs",

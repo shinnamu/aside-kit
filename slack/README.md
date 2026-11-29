@@ -2,7 +2,7 @@
 
 [English README](./README.en.md)
 
-`slack/`는 개인 Slack 에이전트 관제실을 위한 무의존성 부품입니다. Node.js 18 이상, bash, python3만 사용하며 외부 npm 패키지가 없습니다. macOS와 Linux에서 바로 실행할 수 있고, Windows에서는 Git Bash나 WSL처럼 bash가 있는 환경을 사용해 주세요.
+`slack/`는 개인 Slack 에이전트 관제실을 위한 무의존성 부품입니다. Node.js 20 이상, bash, python3만 사용하며 외부 npm 패키지가 없습니다. macOS와 Linux에서 바로 실행할 수 있고, Windows에서는 Git Bash나 WSL처럼 bash가 있는 환경을 사용해 주세요.
 
 이 패키지는 Aside 팀과 무관한 비공식 커뮤니티 키트의 일부입니다.
 

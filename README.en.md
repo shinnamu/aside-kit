@@ -4,7 +4,7 @@
 
 ![aside-kit hero](./assets/github-hero.png)
 
-`aside-kit` is a dependency-free open parts kit for a local working environment centered on Aside Browser. It uses only Node.js 18 or newer, bash, and python3. There are no external npm packages.
+`aside-kit` is a dependency-free open parts kit for a local working environment centered on Aside Browser. It uses only Node.js 20 or newer, bash, and python3. There are no external npm packages.
 
 This is an unofficial community kit. It is not created or supported by the Aside team and is not affiliated with or endorsed by them.
 

@@ -46,6 +46,19 @@ test("package is v1.1.0, dependency-free, and exports exactly the five curated s
   assert.match(pkg.scripts.test, /test:public/);
 });
 
+test("one Node floor: engines, the CI matrix minimum and every README agree", () => {
+  const floor = Number(pkg.engines.node.match(/^>=(\d+)$/)[1]);
+  assert.equal(floor, 20);
+  const ci = readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8");
+  const matrix = ci.match(/node-version:\s*\[([^\]]+)\]/)[1].split(",").map(Number);
+  assert.equal(Math.min(...matrix), floor);
+  for (const file of ["README.md", "README.en.md", "slack/README.md", "slack/README.en.md", "pulse/README.md", "pulse/README.en.md"]) {
+    const text = readFileSync(path.join(root, file), "utf8");
+    assert.ok(text.includes(`Node.js ${floor}`), `${file} should state Node.js ${floor}`);
+    assert.doesNotMatch(text, /Node(\.js)? ?1\d\b/, file);
+  }
+});
+
 test("B5: the exact export-key snapshot of every subpath, about 17 names in all", async () => {
   let total = 0;
   for (const [specifier, names] of Object.entries(EXPECTED_NAMES)) {

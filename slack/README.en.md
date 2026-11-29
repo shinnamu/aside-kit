@@ -2,7 +2,7 @@
 
 [Korean README](./README.md)
 
-`slack/` is a dependency-free package for a personal Slack agent control room. It uses only Node.js 18 or newer, bash, and python3. There are no external npm packages. It runs on macOS and Linux, and on Windows inside a bash environment such as Git Bash or WSL.
+`slack/` is a dependency-free package for a personal Slack agent control room. It uses only Node.js 20 or newer, bash, and python3. There are no external npm packages. It runs on macOS and Linux, and on Windows inside a bash environment such as Git Bash or WSL.
 
 This package is part of an unofficial community kit and is not affiliated with the Aside team.
 
