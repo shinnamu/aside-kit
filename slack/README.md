@@ -68,7 +68,7 @@ set -a; . ./.env; set +a
 | Agent | `manifests/agent.yaml` | `agent.svg` | 일반/복합 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
 | Browser | `manifests/browser.yaml` | `browser.svg` | URL/탭/캡처 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
 | Routines | `manifests/routines.yaml` | `routines.svg` | 정기 보고 DM, Agent Sessions, `agent_session_stopped`, App Home 루틴 목록, `/routines` slash command |
-| Pulse | `manifests/pulse.yaml` | `pulse.svg` | 1-bit 신호 전용 App Home(`messages_tab_enabled: false`, `app_home_opened`만 구독) |
+| Pulse | `manifests/pulse.yaml` | `pulse.svg` | 1-bit 신호 전용 App Home(`messages_tab_enabled: false`, `app_home_opened`만 구독). 홈에 띄울 내용은 직접 `views.publish`로 올립니다(수신기는 이벤트를 기록만 합니다). |
 
 ## 소유자 검사는 fail-closed입니다
 
