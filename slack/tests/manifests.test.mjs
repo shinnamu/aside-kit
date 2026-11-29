@@ -162,6 +162,10 @@ test("role-specific manifest contracts match 4-app split", () => {
     assert.equal(doc.settings.interactivity?.is_enabled, true, `${name} needs interactivity`);
   }
 
+  // Routines answers DMs with the same status bar and Stop control as Agent and Browser, so it needs the same three.
+  assert.ok(routines.features?.agent_view, "routines must configure agent_view");
+  assert.ok(routines.oauth_config.scopes.bot.includes("assistant:write"), "routines needs assistant:write");
+  assert.ok(routines.settings.event_subscriptions.bot_events.includes("agent_session_stopped"), "routines needs agent_session_stopped");
   assert.equal(routines.features.app_home.home_tab_enabled, true);
   assert.equal(routines.features.app_home.messages_tab_enabled, true);
   assert.ok(routines.oauth_config.scopes.bot.includes("commands"));

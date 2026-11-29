@@ -11,6 +11,13 @@ features:
     home_tab_enabled: true
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
+  agent_view:
+    agent_description: Scheduled reports and routine control over Slack DM and App Home.
+    suggested_prompts:
+      - title: List routines
+        message: Show the active routines and when each one runs next.
+      - title: Pause a routine
+        message: Pause the routine I name until I turn it back on.
   bot_user:
     display_name: Routines
     always_online: true
@@ -22,12 +29,14 @@ features:
 oauth_config:
   scopes:
     bot:
+      - assistant:write
       - chat:write
       - commands
       - im:history
 settings:
   event_subscriptions:
     bot_events:
+      - agent_session_stopped
       - app_home_opened
       - message.im
   interactivity:

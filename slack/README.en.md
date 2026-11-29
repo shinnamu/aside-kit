@@ -67,7 +67,7 @@ When splitting the control room into four focused Slack apps instead of one, pai
 | --- | --- | --- | --- |
 | Agent | `manifests/agent.yaml` | `agent.svg` | General and complex DM, Agent Sessions, `agent_session_stopped`, interactivity |
 | Browser | `manifests/browser.yaml` | `browser.svg` | URL, tab, and capture DM, Agent Sessions, `agent_session_stopped`, interactivity |
-| Routines | `manifests/routines.yaml` | `routines.svg` | Periodic DM reports, App Home routine list, `/routines` slash command |
+| Routines | `manifests/routines.yaml` | `routines.svg` | Periodic DM reports, Agent Sessions, `agent_session_stopped`, App Home routine list, `/routines` slash command |
 | Pulse | `manifests/pulse.yaml` | `pulse.svg` | 1-bit signal App Home only (`messages_tab_enabled: false`, `app_home_opened` only) |
 
 ## Owner checks are fail-closed
