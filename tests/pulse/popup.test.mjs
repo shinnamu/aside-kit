@@ -75,7 +75,7 @@ function snap(hotspotState) {
       sleepDisabled: true,
       offline: false,
       power: { source: 'ac', percent: 90 },
-      hotspot: { state: hotspotState, name: 'Namu iPhone' }
+      hotspot: { state: hotspotState, name: 'Example iPhone' }
     },
     prefs: { lowBattery: 20, routineLimit: 3, showHotspot: true }
   };
