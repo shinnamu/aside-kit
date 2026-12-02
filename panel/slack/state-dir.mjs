@@ -1,0 +1,23 @@
+import { chmodSync, mkdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const nonEmpty = (value) => typeof value === "string" && value.trim() ? value.trim() : "";
+
+export function resolveStateDir(env = process.env) {
+  const panel = nonEmpty(env.ASIDE_PANEL_STATE_DIR);
+  if (panel) return panel;
+  const override = nonEmpty(env.SLACK_BUTTONS_STATE_DIR);
+  if (override) return override;
+  const xdg = nonEmpty(env.XDG_STATE_HOME);
+  if (xdg) return path.join(xdg, "aside-kit-slack");
+  const localAppData = nonEmpty(env.LOCALAPPDATA);
+  if (localAppData) return path.join(localAppData, "aside-kit-slack");
+  return path.join(os.homedir(), ".local", "state", "aside-kit-slack");
+}
+
+export function ensureStateDir(dir = resolveStateDir()) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  return dir;
+}

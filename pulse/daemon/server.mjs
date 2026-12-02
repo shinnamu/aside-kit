@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
   atomicWriteFileSync,
@@ -18,9 +18,11 @@ import {
   loadPartsContract,
   VALID_INDICATE,
   VALID_MODES,
-  VALID_WORKMODES
+  VALID_AWAKE_MODES
 } from './measure.mjs';
 import { createDarwinNotifyWatcher, postDarwinNotify } from './notify.mjs';
+import { validateSnapshot } from '../contract.mjs';
+import { formatScheduleLabel } from '../schedule-label.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DAEMON_VERSION = '1b';
@@ -117,6 +119,7 @@ export async function readRoutinesSnapshot({
         isOneOff: oneOffFlag,
         nextRunAt: r?.next_run_at != null ? String(r.next_run_at) : null,
         rrule: r?.rrule != null ? String(r.rrule) : null,
+        scheduleLabel: formatScheduleLabel(r?.rrule, r?.next_run_at),
         channelId,
         channelUrl
       };
@@ -136,6 +139,16 @@ export async function readRoutinesSnapshot({
       routines: []
     };
   }
+}
+
+async function measuredSnapshot(measurer, options) {
+  const snapshot = await measurer.getSnapshot(options);
+  const check = validateSnapshot(snapshot);
+  if (!check.ok) {
+    const details = check.errors.map((error) => `${error.path}: ${error.message}`).join('; ');
+    throw Object.assign(new Error(`snapshot failed validateSnapshot: ${details}`), { statusCode: 500 });
+  }
+  return snapshot;
 }
 
 function sendJson(res, statusCode, payload) {
@@ -230,6 +243,19 @@ export function createDaemonServer(options = {}) {
   const token = loadOrCreateToken(stateDir);
   const daemonMetaPath = path.join(stateDir, 'daemon.json');
 
+  let brightnessChild = null;
+  let brightnessRestartTimer = null;
+  let brightnessRestartDelayMs = 2000;
+  let brightnessStartedAt = 0;
+
+  const isBrightnessSupervised = () =>
+    Boolean(
+      brightnessChild &&
+      !brightnessChild.killed &&
+      brightnessChild.exitCode === null &&
+      pidIsAlive(brightnessChild.pid)
+    );
+
   const measurer =
     options.measurer ??
     createMeasurer({
@@ -237,7 +263,7 @@ export function createDaemonServer(options = {}) {
       partsContract,
       homeDir,
       stateDir,
-      workmodeCommand: options.workmodeCommand,
+      awakeCommand: options.awakeCommand,
       execFileAsync: options.execFileAsync,
       spawnFn: options.spawnFn,
       killProcess: options.killProcess,
@@ -245,21 +271,246 @@ export function createDaemonServer(options = {}) {
       caffeinateProcessMatches: options.caffeinateProcessMatches,
       now: options.now,
       externalCacheTtlMs: options.externalCacheTtlMs,
-      readDefaults: options.readDefaults
+      readDefaults: options.readDefaults,
+      sessionDirs: options.sessionDirs,
+      sessionsReader: options.sessionsReader,
+      measureOffline: options.measureOffline,
+      offline: options.offline,
+      measureHotspot: options.measureHotspot,
+      hotspot: options.hotspot,
+      hotspotAction: options.hotspotAction,
+      measurePowerInfo: options.measurePowerInfo,
+      powerInfo: options.powerInfo,
+      measureDisplaySleepMinutes: options.measureDisplaySleepMinutes,
+      displaySleepMinutes: options.displaySleepMinutes,
+      dimDisplay: options.dimDisplay,
+      undimDisplay: options.undimDisplay,
+      isBrightnessSupervised,
+      helperPath: options.helperPath,
+      prefsPath: options.prefsPath
     });
 
   const keepaliveMs = options.keepaliveMs ?? 25_000;
   const disableNotifyWatch = options.disableNotifyWatch;
   const disableNotifyPost = options.disableNotifyPost;
+  const daemonDir = path.dirname(fileURLToPath(import.meta.url));
+  const extDir =
+    options.extDir ??
+    process.env.ASIDE_PULSE_EXT_DIR ??
+    path.resolve(daemonDir, '..', '..', 'panel', 'extension');
+  const helperPath =
+    options.helperPath ??
+    process.env.ASIDE_PULSE_MACOS_HELPER ??
+    path.join(stateDir, 'pulse-macos');
+  const panelStatePath = path.join(stateDir, 'panel-state.json');
+  const panelPidPath = path.join(stateDir, 'panel.pid');
+
+  const disableBrightnessWatch =
+    options.disableBrightnessWatch ??
+    process.env.ASIDE_PULSE_DISABLE_BRIGHTNESS_WATCH === '1';
+
+  const disablePanelWarm =
+    options.disablePanelWarm ??
+    process.env.ASIDE_PULSE_DISABLE_PANEL_WARM === '1';
+
+  function startBrightnessWatcher() {
+    if (closed || disableBrightnessWatch || process.platform !== 'darwin') return;
+    if (!fs.existsSync(helperPath)) return;
+    if (isBrightnessSupervised()) return;
+    try {
+      const child = spawn(
+        helperPath,
+        ['brightness-watch', stateDir, '--parent-pid', String(process.pid)],
+        { stdio: 'ignore' }
+      );
+      brightnessChild = child;
+      brightnessStartedAt = Date.now();
+      child.on('exit', () => {
+        if (brightnessChild === child) brightnessChild = null;
+        if (!closed && !brightnessRestartTimer) {
+          const livedMs = Date.now() - brightnessStartedAt;
+          const delay = livedMs >= 10_000 ? 2000 : brightnessRestartDelayMs;
+          brightnessRestartDelayMs = Math.min(delay * 2, 30_000);
+          brightnessRestartTimer = setTimeout(() => {
+            brightnessRestartTimer = null;
+            startBrightnessWatcher();
+          }, delay);
+          brightnessRestartTimer.unref?.();
+        }
+      });
+      child.on('error', () => {
+        if (brightnessChild === child) brightnessChild = null;
+      });
+      child.unref?.();
+    } catch {
+      brightnessChild = null;
+    }
+  }
+
+  function stopBrightnessWatcher() {
+    if (brightnessRestartTimer) {
+      clearTimeout(brightnessRestartTimer);
+      brightnessRestartTimer = null;
+    }
+    if (brightnessChild) {
+      try {
+        brightnessChild.kill('SIGTERM');
+      } catch {
+      }
+      brightnessChild = null;
+    }
+    const watchPidPath = path.join(stateDir, 'brightness-watch.pid');
+    try {
+      const pid = Number(fs.readFileSync(watchPidPath, 'utf8').trim());
+      if (pidIsAlive(pid)) process.kill(pid, 'SIGTERM');
+    } catch {
+    }
+  }
 
   const sseClients = new Set();
   let keepaliveTimer = null;
   let notifyWatcher = null;
   let notifyDebounceTimer = null;
+  let panelChild = null;
+  let panelRestartTimer = null;
+  let panelRestartDelayMs = 2000;
+  let panelStartedAt = 0;
+  let pendingOpenUrl = null;
   let startedAtMs = Date.now();
   let actualPort = requestedPort;
   let started = false;
   let closed = false;
+
+  function pidIsAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 1) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function readPanelState() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(panelStatePath, 'utf8'));
+      const pid = Number(parsed?.pid);
+      if (!pidIsAlive(pid)) return { open: false, pid: null, seq: 0 };
+      const seq = Number.isInteger(parsed?.seq) ? parsed.seq : 0;
+      return { open: parsed?.open === true, pid, seq };
+    } catch {
+      return { open: false, pid: null, seq: 0 };
+    }
+  }
+
+  function isOwnPanelAlive() {
+    return Boolean(
+      panelChild &&
+      !panelChild.killed &&
+      panelChild.exitCode === null &&
+      pidIsAlive(panelChild.pid)
+    );
+  }
+
+  function readPanelPidFile() {
+    try {
+      const pid = Number(fs.readFileSync(panelPidPath, 'utf8').trim());
+      if (pidIsAlive(pid)) return pid;
+    } catch {
+    }
+    return null;
+  }
+
+  function readPanelPid() {
+    if (isOwnPanelAlive()) return panelChild.pid;
+    return readPanelPidFile();
+  }
+
+  function canUseNativePanel() {
+    return (
+      process.platform === 'darwin' &&
+      fs.existsSync(helperPath) &&
+      fs.existsSync(path.join(extDir, 'popup.html'))
+    );
+  }
+
+  function spawnNativePanel(showImmediately) {
+    const args = ['panel', extDir, stateDir, '--parent-pid', String(process.pid)];
+    if (showImmediately) args.push('--show');
+    const child = spawn(helperPath, args, { stdio: 'ignore' });
+    panelChild = child;
+    panelStartedAt = Date.now();
+    child.on('exit', () => {
+      if (panelChild === child) panelChild = null;
+      if (!closed && !disablePanelWarm && !panelRestartTimer) {
+        const livedMs = Date.now() - panelStartedAt;
+        const delay = livedMs >= 10_000 ? 2000 : panelRestartDelayMs;
+        panelRestartDelayMs = Math.min(delay * 2, 30_000);
+        panelRestartTimer = setTimeout(() => {
+          panelRestartTimer = null;
+          warmNativePanel();
+        }, delay);
+        panelRestartTimer.unref?.();
+      }
+    });
+    child.on('error', () => {
+      if (panelChild === child) panelChild = null;
+    });
+    child.unref?.();
+    return child;
+  }
+
+  function warmNativePanel() {
+    if (closed || disablePanelWarm || !canUseNativePanel()) return;
+    if (isOwnPanelAlive()) return;
+    const stalePid = readPanelPidFile();
+    if (stalePid) {
+      try {
+        process.kill(stalePid, 'SIGTERM');
+      } catch {
+      }
+    }
+    try {
+      spawnNativePanel(false);
+    } catch {
+      panelChild = null;
+    }
+  }
+
+  async function waitForPanelChange(before, timeoutMs = 180) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+      const cur = readPanelState();
+      if (cur.open !== before.open || (cur.seq > 0 && cur.seq !== before.seq)) {
+        return cur.open;
+      }
+    }
+    return readPanelState().open;
+  }
+
+  async function toggleNativePanel() {
+    if (!canUseNativePanel()) {
+      return { ok: true, supported: false, open: false, reason: 'unsupported' };
+    }
+    const existingPid = readPanelPid();
+    if (existingPid) {
+      const before = readPanelState();
+      try {
+        process.kill(existingPid, 'SIGUSR1');
+        const open = await waitForPanelChange(before, 180);
+        return { ok: true, supported: true, open };
+      } catch {
+      }
+    }
+    try {
+      spawnNativePanel(true);
+      const open = await waitForPanelChange({ open: false, seq: 0 }, 400);
+      return { ok: true, supported: true, open: open || true };
+    } catch (err) {
+      return { ok: false, supported: false, error: err?.message || 'panel launch failed' };
+    }
+  }
 
   function writeSseEvent(res, eventName, dataObj) {
     if (res.writableEnded || res.destroyed) return;
@@ -284,10 +535,9 @@ export function createDaemonServer(options = {}) {
       if (closed || sseClients.size === 0) return;
       try {
         measurer.invalidateCache();
-        const snapshot = await measurer.getSnapshot();
+        const snapshot = await measuredSnapshot(measurer);
         broadcastSnapshot(snapshot);
       } catch {
-        // ignore transient measurement errors during notify broadcast
       }
     }, 50);
     notifyDebounceTimer.unref?.();
@@ -316,12 +566,12 @@ export function createDaemonServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/v1/snapshot') {
-      const snapshot = await measurer.getSnapshot();
+      const snapshot = await measuredSnapshot(measurer);
       return sendJson(res, 200, snapshot);
     }
 
     if (method === 'GET' && pathname === '/v1/parts') {
-      const snapshot = await measurer.getSnapshot();
+      const snapshot = await measuredSnapshot(measurer);
       return sendJson(res, 200, { ok: true, parts: snapshot.parts });
     }
 
@@ -339,6 +589,65 @@ export function createDaemonServer(options = {}) {
         workspaceBase: options.slackWorkspaceBase ?? process.env.ASIDE_SLACK_WORKSPACE_URL ?? null
       });
       return sendJson(res, 200, payload);
+    }
+
+    if (method === 'GET' && pathname === '/v1/prefs') {
+      return sendJson(res, 200, { ok: true, prefs: measurer.loadPrefs() });
+    }
+
+    if (method === 'POST' && pathname === '/v1/prefs') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+      try {
+        const prefs = measurer.writePrefs(body);
+        return sendJson(res, 200, { ok: true, prefs });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message || 'invalid prefs' });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/v1/panel/toggle') {
+      const result = await toggleNativePanel();
+      return sendJson(res, 200, result);
+    }
+
+    if (method === 'GET' && pathname === '/v1/panel/poll') {
+      const state = readPanelState();
+      const openUrl = pendingOpenUrl;
+      pendingOpenUrl = null;
+      const snapshot = await measuredSnapshot(measurer);
+      return sendJson(res, 200, { ok: true, open: state.open, openUrl, snapshot });
+    }
+
+    if (method === 'POST' && pathname === '/v1/panel/open-url') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+      const targetUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!/^(chrome-extension|https?):\/\//i.test(targetUrl)) {
+        return sendJson(res, 400, { ok: false, error: 'invalid url' });
+      }
+      pendingOpenUrl = targetUrl;
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && (pathname === '/v1/hotspot/join' || pathname === '/v1/hotspot/disconnect')) {
+      try {
+        if (pathname.endsWith('/join')) await measurer.hotspotJoin();
+        else await measurer.hotspotDisconnect();
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, { ok: false, error: err.message || 'hotspot action failed' });
+      }
+      const snapshot = await measuredSnapshot(measurer);
+      broadcastSnapshot(snapshot);
+      return sendJson(res, 200, snapshot);
     }
 
     if (method === 'GET' && pathname === '/v1/events') {
@@ -362,7 +671,7 @@ export function createDaemonServer(options = {}) {
       res.on('error', cleanup);
 
       try {
-        const snapshot = await measurer.getSnapshot();
+        const snapshot = await measuredSnapshot(measurer);
         if (sseClients.has(res)) {
           writeSseEvent(res, 'snapshot', snapshot);
         }
@@ -392,7 +701,7 @@ export function createDaemonServer(options = {}) {
         disabled: disableNotifyPost,
         execFileAsync: options.notifyExecFileAsync
       });
-      const snapshot = await measurer.getSnapshot();
+      const snapshot = await measuredSnapshot(measurer);
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -417,37 +726,37 @@ export function createDaemonServer(options = {}) {
         disabled: disableNotifyPost,
         execFileAsync: options.notifyExecFileAsync
       });
-      const snapshot = await measurer.getSnapshot();
+      const snapshot = await measuredSnapshot(measurer);
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
 
-    if (method === 'POST' && pathname === '/v1/workmode') {
+    if (method === 'POST' && pathname === '/v1/awake') {
       let body;
       try {
         body = await readJsonBody(req);
       } catch (err) {
         return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
       }
-      if (!VALID_WORKMODES.includes(body.mode)) {
+      if (!VALID_AWAKE_MODES.includes(body.mode)) {
         return sendJson(res, 400, {
           ok: false,
-          error: `invalid workmode: expected one of ${VALID_WORKMODES.join(', ')}`
+          error: `invalid awake: expected one of ${VALID_AWAKE_MODES.join(', ')}`
         });
       }
       try {
-        await measurer.setWorkmode(body.mode);
+        await measurer.setAwake(body.mode);
       } catch (err) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
-          error: err.message || 'workmode command failed'
+          error: err.message || 'awake command failed'
         });
       }
-      await postDarwinNotify(identityContract.workmodeNotifyKey, {
+      await postDarwinNotify(identityContract.awakeNotifyKey, {
         disabled: disableNotifyPost,
         execFileAsync: options.notifyExecFileAsync
       });
-      const snapshot = await measurer.getSnapshot();
+      const snapshot = await measuredSnapshot(measurer);
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -507,10 +816,13 @@ export function createDaemonServer(options = {}) {
     );
 
     notifyWatcher = createDarwinNotifyWatcher(
-      [identityContract.notifyKey, identityContract.workmodeNotifyKey],
+      [identityContract.notifyKey, identityContract.awakeNotifyKey],
       () => scheduleNotifyBroadcast(),
       { disabled: disableNotifyWatch, spawnFn: options.notifySpawnFn }
     );
+
+    startBrightnessWatcher();
+    warmNativePanel();
 
     keepaliveTimer = setInterval(() => {
       for (const res of Array.from(sseClients)) {
@@ -546,12 +858,31 @@ export function createDaemonServer(options = {}) {
       notifyWatcher.close();
       notifyWatcher = null;
     }
+    stopBrightnessWatcher();
+    if (panelRestartTimer) {
+      clearTimeout(panelRestartTimer);
+      panelRestartTimer = null;
+    }
+    const ownPid = isOwnPanelAlive() ? panelChild.pid : null;
+    if (ownPid) {
+      try {
+        process.kill(ownPid, 'SIGTERM');
+      } catch {
+      }
+    }
+    const filePid = readPanelPidFile();
+    if (filePid && filePid !== ownPid) {
+      try {
+        process.kill(filePid, 'SIGTERM');
+      } catch {
+      }
+    }
+    panelChild = null;
 
     for (const res of Array.from(sseClients)) {
       try {
         res.end();
       } catch {
-        // ignore
       }
     }
     sseClients.clear();
@@ -566,7 +897,6 @@ export function createDaemonServer(options = {}) {
     try {
       fs.rmSync(daemonMetaPath, { force: true });
     } catch {
-      // ignore
     }
   }
 

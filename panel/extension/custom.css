@@ -1,0 +1,6 @@
+/* custom.css: your slot for popup visual mods. It loads after popup.css, so anything here wins
+   over the core styles. This file is yours to edit; comments are allowed here and nowhere else
+   in the kit. Example:
+
+   .ap-brand { letter-spacing: 0.08em; }
+*/

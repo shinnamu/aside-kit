@@ -1,76 +1,81 @@
 # aside-kit
 
-[Korean README](./README.md) · [Project page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
+[한국어 README](./README.md) · [Introduction page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
 
 ![aside-kit hero](./assets/github-hero.png)
 
-`aside-kit` is a dependency-free open parts kit for a local working environment centered on Aside Browser. It uses only Node.js 20 or newer, bash, and python3. There are no external npm packages.
+`aside-kit` is a dependency-free open parts kit for a local working environment centered on the Aside Browser. It uses only Node.js 20 or newer and bash, with no external npm packages.
 
-This is an unofficial community kit. It is not created or supported by the Aside team and is not affiliated with or endorsed by them.
+This repository is an unofficial community kit, not an official package made or endorsed by the Aside team. It is not affiliated with or endorsed by the Aside team.
 
-The Aside name and marks belong to their respective owners. The MIT license covers this repository's code and documentation only.
+The Aside name and mark belong to their respective owners. The MIT license applies only to the code and documents in this repository.
 
-The only product name used outside is `aside-kit`. `slack/` (in-slack) and `pulse/` (Pulse) are internal components inside it.
+The product name facing outward is `aside-kit` alone. `order/`, `pulse/`, and `panel/` are the three axes inside it.
 
-## Why this exists
+## Why it exists
 
-A tool is an extension of a human, and a curriculum you can graduate from. `aside-kit` did not start from a technical spec. It started from gaps a designer-engineer without a computer science background ran into while using Aside every day: there was no way to see what the agent was doing, and no way to open the Mac while away from it.
+Tools are extensions of people, and a curriculum you can graduate from. `aside-kit` did not start from a technical spec. It started from the lacks a designer-engineer without a computer science degree felt using Aside every day. There was no way to see what state an agent was in, and no way to open the Mac while away.
 
-So instead of waiting for official features, it builds workaround tools. A browser extension turns state into a dot in the toolbar, and Slack becomes a command surface you hold in your hand. These parts make the hidden structure of the system readable to people. Once the structure feels familiar, you can take a part off and move on.
+So instead of waiting for official features, I built tools that route around. The browser extension surfaces state as a dot on the toolbar, and Slack becomes the screen you command from your hand. These parts show the hidden system structure in a form people can read. Once the structure is in your hands, you can detach the parts and move on.
 
-## Three-role model
+## Three axes: order, pulse, panel
 
-| Role | Meaning | Parts in this repository |
+| Axis | Boundary (what it owns) | Inside |
 |---|---|---|
-| Browser | The execution environment with the user's local browser and signed-in state | `pulse/` reads and displays Aside Browser state |
-| Routines | Local routines repeatedly run in the browser | `pulse/` lists local routines in the popup |
-| Agent | The operating surface for an agent that receives work and reports results | `slack/` connects Slack DMs, buttons, threads, and streaming replies |
+| `order/` | The single source of rules: directives, editorial rules, the executable output contract, and precedents | `rules.md`, `output.md` (en/ko), `output.mjs`, `output-cases.json`, `precedents/` |
+| `pulse/` | Invisible local wiring: the 1-bit contract, the daemon, the Native Messaging host, the installer | `contract.mjs` and `contract/`, `daemon/`, `host.mjs`, `install.sh` |
+| `panel/` | Every human-facing surface | `extension/` (browser toolbar and popup), `slack/` (the 4-app Slack control panel) |
 
-The two packages can be used independently. `slack/` is an OS-agnostic Slack control-room package, while `pulse/` is a local status package that only works on macOS with Aside Browser.
+The three-role model is unchanged. Browser (outer ring) is the harness people and agents share, and `panel/extension/` plus `pulse/` show the Awake state and whether anything is running as a 1-bit dot. Routines (tilted ellipse) are the repeating orbit that runs on its own along the time axis, read through `/routines` in `panel/slack/`. Agent (center star) is judgment and conversation exchanged directly with the person, and `panel/slack/` connects automatic numbered choice buttons, long answers split into threads, and streaming.
 
-## Selective exposure as an editorial guide
+Each axis works on its own. `panel/slack/` is an OS-agnostic Slack control panel, while `pulse/` and `panel/extension/` are local state parts that run only on macOS with the Aside Browser.
 
-Since v1.1, `aside-kit` is a dependency-free ESM library that exposes a narrow set of curated parts instead of a flat bundle of scripts. Like `libghostty` or Apple's curated APIs, it does not publish every file inside. It promises 17 small, well-shaped names. The narrow `"exports"` map is the editorial guide: rules for output length, headers, choice buttons and owner checks live in executable functions, not only in prose. Opening a name later is free and closing one is a breaking change, so the map starts narrow.
+## Selective exposure: the library as an editorial guide
 
-### Public exports map
+`aside-kit` is not a bundle of scripts but a dependency-free ESM library that exposes only a narrow selection of parts. Like `libghostty` or Apple's curated APIs, it does not open every file inside; it promises only 20 small polished names. This narrow `"exports"` map is the editorial guide. Rules like output length, the header, choice buttons, and the owner check live not only in documents but in functions that run. Opening later is free and closing is a breaking change, so the start is narrow.
 
-Five subpaths plus `package.json`, nothing else. Each subpath points to a thin file that lists its names one by one (no `export *`), not to an implementation file. Opening one more name is a reviewed change: it has to edit the name snapshot in `tests/public-api.test.mjs`.
+### The public exports map
 
-| Subpath | File | Names |
+Only six subpaths plus `package.json`. Opening one name is a reviewed change that has to edit the name snapshot in `tests/public-api.test.mjs`.
+
+| Subpath | File | Exported names |
 |---|---|---|
-| `aside-kit/slack/output` | `slack/output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `OUTPUT_LIMITS` |
-| `aside-kit/slack/render` | `slack/render.mjs` | `renderMessage`, `renderClosed` |
-| `aside-kit/slack/gate` | `slack/gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
-| `aside-kit/slack/stream` | `slack/stream.mjs` | `streamReply`, `setAgentStatus` |
+| `aside-kit/order/output` | `order/output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `isComposedMessage`, `OUTPUT_LIMITS` |
 | `aside-kit/pulse/contract` | `pulse/contract.mjs` | `validateSignal`, `validateSnapshot`, `isStale`, `PULSE_CONTRACT` |
+| `aside-kit/panel/slack/render` | `panel/slack/render.mjs` | `renderMessage`, `renderClosed` |
+| `aside-kit/panel/slack/gate` | `panel/slack/gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
+| `aside-kit/panel/slack/stream` | `panel/slack/stream.mjs` | `streamReply`, `streamPlan`, `setAgentStatus` |
+| `aside-kit/panel/slack/cards` | `panel/slack/cards.mjs` | `createCards` |
 | `aside-kit/package.json` | `package.json` | Metadata |
 
-`exports` protects **package-name imports only**. A path such as `aside-kit/slack/lib/gate.mjs` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`, but a checkout can still import files by relative path. The package is `private` and is not published to npm: inside the repository it uses package self-reference, and other projects use a git dependency or a copy under the same name.
+`exports` blocks internal files **for package-name imports only**. A path like `aside-kit/panel/slack/receiver.mjs` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`, but nothing stops a checkout from importing files by relative path. The package is `private` and is not published to npm: inside the repository it uses package self-reference, and other projects use a git dependency or a copy under the same name.
 
-### What is intentionally NOT exported (and why)
+### What we did not open, and why
 
-What stays closed is the editorial guide.
+What stays closed is the editorial guidance. The precedents live in `order/precedents/`.
 
-| Not exported | Why |
+| Not opened | Why |
 |---|---|
-| Raw `api()`, `GET_METHODS`, `buildApiRequest` | They would be a way around the editorial rules. The one public path to Slack is `composeMessage` then `renderMessage`. |
-| Reusable buttons | Consent is single-use. A button is tied to one ask created by `createGate().ask()`, and after it is used it is refused as `replayed`. |
-| `ALLOW_ANY_USER` and the owner helpers that read the environment | The library never reads the environment. `createGate({ ownerId })` admits only the owner it was given. Environment variables belong to the CLI and receiver boundary and are for experiments only. |
-| State directory paths (`resolveStateDir`) | Paths are the reference implementation's business, not a contract. You pass `stateDir` to `createGate`. |
-| `MiniWebSocket`, `inspectFrameHeader`, the whole receiver | Opening its 44 names would still have left no entry point to start a receiver. When `startReceiver` exists it can be opened. The CLI (`node slack/lib/slack-buttons.mjs`) is unchanged. |
-| `loadContracts`, enum constants | The local DB path and port belong to the reference daemon. The contract ships as one frozen `PULSE_CONTRACT`. |
-| `autoSplit`, `splitThread`, `rootMax` | Past 450 characters the message fails and a person splits it with `===THREAD===`. A feature that cuts for you, or a limit the environment can loosen, contradicts the guide. |
-| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | Halt, trace and single-use checks live behind the one door, `createGate`. A one-liner that lifts a halt (`bindKillSwitch`) cannot be public. |
+| Raw `api()`, `GET_METHODS`, `buildApiRequest` | They would be a way around the editorial rules. The only public path to Slack is `composeMessage` then `renderMessage`. |
+| Reusable buttons | Consent is single-use. A button is bound to one ask made by `createGate().ask()`, and once spent it is refused as `replayed`. |
+| `ALLOW_ANY_USER`, `allowAnyUser`, `isOwner`, `ownerId` | The library does not read the environment. `createGate({ ownerId })` passes only the owner given as an argument. Environment variables are the business of the CLI and receiver boundary, and experimental only. |
+| State directory resolution (`resolveStateDir`) | The path is the reference implementation's affair, not a contract. `stateDir` is passed to `createGate` as an argument. |
+| `MiniWebSocket`, `inspectFrameHeader`, the whole receiver | Opening the names would still leave no entry point to start a receiver. When one exists it can be opened. Run the receiver with `node panel/slack/receiver.mjs`. |
+| `loadContracts`, enum constants | Local DB paths and ports are the reference daemon's affair. The contract is exposed as the single frozen `PULSE_CONTRACT`. |
+| `THREAD_MARKER`, `parseClosing`, `splitThread`, `extractChoices` | Thread splitting and choice extraction are read through the single return value of `validateOutput` (`root`, `replies`, `header`, `closing`, `choices`). |
+| `autoSplit`, `rootMax` | Over 450 characters the post fails and a person splits it with `===THREAD===`. A feature that cuts for you and a limit loosened by environment variable contradict the editorial guidance. |
+| `streamStructuredChunks`, `taskUpdateChunk`, `feedbackButtonsBlock`, `buildTableBlock`, `buildLayoutBlock`, `createRegistry` | Raw chunk streaming and the card internals stay closed. Plan streaming goes through `streamPlan` alone, which requires the gate and a composed message. |
+| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | Halt, trace and single-use checks sit behind the single `createGate` sentence. The one line that would bypass the halt (`bindKillSwitch`) cannot be public. |
 
-### 30-second consumer quickstart
+### The 30-second consumer check
 
-`examples/minimal-bot.mjs` is an example of at most 25 lines that imports only three public subpaths. It runs with no network and no tokens.
+`examples/minimal-bot.mjs` is an example of 25 lines or fewer that imports only three public subpaths. It runs without a network or tokens.
 
 ```bash
 node examples/minimal-bot.mjs
 ```
 
-It opens the door with `createGate`, builds a rule-abiding message with `composeMessage`, adds buttons with `renderMessage`, lets `gate.admit` accept the owner's click, refuses the same click again and a click from someone else, blocks a click after `gate.halt`, and confirms the trace is intact.
+It opens a gate with `createGate`, builds a rule-conforming message with `composeMessage`, attaches buttons with `renderMessage`, lets `gate.admit` accept the owner's click, refuse the same click again and a stranger's click, blocks clicks after `gate.halt`, and confirms the trace is intact.
 
 ```text
 owner click: true
@@ -80,28 +85,28 @@ after halt: halted
 trace intact: true
 ```
 
-### gate: safety primitives for multiple agents, and their honest scope
+### gate: a safety part for many agents, and an honest scope
 
-One `createGate({ ownerId, stateDir })` joins four checks in a fixed order (owner, halted, single-use claim and expiry, trace). Below is what the code really does and what it does not.
+One `createGate({ ownerId, stateDir })` binds four things in a fixed order (owner, halt, single-use claim and expiry, trace). Below is what the code actually does and does not do.
 
-- **The owner check is fail-closed.** `createGate` throws without an `ownerId`. A click from anyone else is refused as `not_owner` and traced.
-- **Single-use consent is enforced at click time.** Clicks and typed replies go through the same claim (`renameSync` of `posts/<id>.json` into `posts/done/`). The rename is atomic, so when a click and a reply race, only one gets through and the other is refused as `replayed`. A click with no open ask (already spent, or never there) is refused as `replayed` or `unknown` and traced. An ask expires after 24 hours (`expired`). The order is claim, trace, dispatch, screen update.
-- **Closing buttons on a typed reply is DM-only.** The manifest subscribes to `message.im` only, so typing a reply to a button post in a channel does not remove its buttons (a click is still single-use). To cover channels you would add the `message.channels` subscription yourself. When a button post was itself a thread reply, open asks in the same thread are still found and closed.
-- **The trace catches in-place edits by itself.** `createGate` writes `<stateDir>/trace.jsonl` as JSONL linked by a SHA-256 hash chain. Editing, removing or reordering an entry makes `verifyTrace` name the position, and a field the hash does not cover is rejected. Several processes can write one file: a lock and a re-read from disk keep the chain from forking, and if a crash left a torn last line, the fragment moves to `trace.torn-<time>`, a `trace.recovered` entry is written, and writing continues. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are scrubbed before hashing, and hook results store only a `sha256`, never the body.
-- **But a local trace alone cannot catch truncation or a full rewrite.** Whoever can write the state directory (an agent running as the same user) can recompute every hash from the start. Catching that takes an anchor kept outside the file. When the receiver closes a button it stamps the first 12 hex characters of the head hash into Slack's context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). Pass those 12 characters to `gate.verify({ anchor })` or `verifyTrace(lines, { anchor })` to check that the entry is still in the chain. Under the same user's permissions, a local trace alone cannot be made tamper-proof.
-- **The Stop button halts everything, not part of it.** `gate.halt` writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously, aborts the `AbortSignal`, calls `onHalt`, and only then traces (a trace failure cannot keep the halt from happening). A receiver restarts halted, and `post` and `edit` in `slack_cli.py` and the streaming CLI exit with code 3 while the file exists. The optional `ON_HALT_CMD` is a hook with the same shape as `ON_ACTION_CMD` that tells the agent runtime to stop. Resuming is an explicit act: the owner runs `node slack/lib/slack-buttons.mjs resume` and restarts the receiver, and it is traced. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent.
-- **Hook child processes do not inherit `SLACK_APP_TOKEN`.** Only the bot token is passed on.
+- **The owner check is fail-closed.** Without `ownerId`, `createGate` throws. A click by anyone but the owner is refused as `not_owner` and traced.
+- **Single-use consent is enforced at press time.** A click and a typed reply go through the same claim (`renameSync` of `posts/<id>.json` into `posts/done/`). The rename is atomic, so when a click and a reply race, only one gets through and the other is refused as `replayed`. A click with no open record (already spent or never there) is refused as `replayed` or `unknown` and traced. Records become `expired` after 24 hours. The order is claim, trace, dispatch, screen update.
+- **Unbuttoning on a typed reply is scoped to DMs.** The manifest subscribes only to `message.im`, so a typed reply to a button post in a channel does not collect the buttons automatically (clicks are still single-use). To cover channel posts, add a `message.channels` subscription yourself. When a button post was itself a thread reply, a reply in the same thread still finds the open ask.
+- **The trace catches in-place edits by itself.** `createGate` writes JSONL chained with SHA-256 hashes to `<stateDir>/trace.jsonl`. Edit, delete or reorder an entry and `verifyTrace` tells you the position, and it also rejects entries carrying fields the hash does not cover. Several processes writing the same file cannot split the chain, thanks to locking and re-reading from disk; if the writer dies mid-line and only the last line is broken, the fragment is moved aside to `trace.torn-<time>`, a `trace.recovered` entry is left, and writing continues. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are masked before hashing, and hook results keep only a `sha256` instead of the body.
+- **But a local trace alone cannot catch truncation and wholesale rewriting.** Anyone who can write the state directory (an agent running as the same user) can recompute the hashes from scratch. To catch that, compare against an anchor kept outside the file. When the receiver closes a button, it stamps the first 12 characters of the head hash into the Slack context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). Pass those 12 characters to `gate.verify({ anchor })` or `verifyTrace(lines, { anchor })` to confirm the entry is still in the chain. Under the same user's permissions there is no way to make a local-only trace tamper-proof.
+- **The Stop button halts everything, not part of it.** `gate.halt` writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously, aborts the `AbortSignal`, calls `onHalt`, and only then traces (a trace failure cannot keep the halt from happening). A receiver restarts halted, and `post`, `edit` and `stream` in `panel/slack/cli/slack.mjs` exit with code 3 while the file exists. The optional `ON_HALT_CMD` is a hook with the same shape as `ON_ACTION_CMD` that tells the agent runtime to stop. Resuming is an explicit act: the owner runs `node panel/slack/receiver.mjs resume` and restarts the receiver, and it is traced. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent.
+- **Hook child processes do not inherit `SLACK_APP_TOKEN`.** Only the bot token remains.
 
 ## Packages
 
-| Package | Supported environment | What it does | Docs |
+| Package | Supported environments | What it does | Docs |
 |---|---|---|---|
-| [`slack/`](./slack/) | macOS, Linux, bash environments on Windows | Slack app manifest, output rules, automatic buttons for numbered choices, Socket Mode receiver, streaming replies, experimental Feature Lab | [`slack/README.en.md`](./slack/README.en.md) |
-| [`pulse/`](./pulse/) | macOS + Aside Browser only | Browser toolbar status dot, Awake/Sleep toggle, local Aside routine list, loopback daemon, Native Messaging host | [`pulse/README.en.md`](./pulse/README.en.md) |
+| [`panel/slack/`](./panel/slack/) | macOS, Linux, Windows (WSL / Git Bash) | 4 Slack app manifests and icons, the output-rules enforcement CLI, automatic numbered choice buttons, the Socket Mode receiver, streaming replies, the `/routines` card | [`panel/slack/README.en.md`](./panel/slack/README.en.md) |
+| [`pulse/`](./pulse/) + [`panel/extension/`](./panel/extension/) | macOS + Aside Browser only | Browser toolbar state dot, Awake/Sleep toggle, loopback daemon and Native Messaging host | [`pulse/README.en.md`](./pulse/README.en.md) |
 
-## Run the 1-minute verification first
+## Run the one-minute verification first
 
-Before creating Slack tokens or installing anything into launchd, run the checks that do not use the network or change system settings:
+Before creating Slack tokens or installing launchd, run the verification that changes neither the network nor system settings.
 
 ```bash
 npm test
@@ -111,51 +116,49 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test` checks Slack payload construction, owner checks, Feature Lab, the Pulse daemon, extension structure, and Native Messaging framing. It also checks the public API (an exact name snapshot of 17 names, blocked internal paths, single-use claims, persistent halt, hash chain), runs `examples/minimal-bot.mjs`, and runs one shared case list through both the Node and the Python rules.
-- `--dry-run` prints the Native Messaging host manifest and launchd plist without writing them.
-- There are no external npm dependencies, so you can run everything without `npm install`.
+- `npm test` checks the output rules (`test:order`), the Pulse daemon and extension structure (`test:pulse`), and Slack payload construction, owner checks and cards (`test:panel`). It also checks the public API (an exact name snapshot of 20 names, blocked internal paths, single-use claims, persistent halt, hash chain), runs `examples/minimal-bot.mjs`, and checks that the CLI and the library agree on every case in `order/output-cases.json` (`test:public`).
+- `--dry-run` prints what the Native Messaging host manifest and the launchd plist would contain without writing them.
+- There are no external npm dependencies, so everything runs without `npm install`.
 
 ## Quick start
 
-### Slack control room: `slack/`
+### Slack control panel: `panel/slack/`
 
-1. Run `node --test slack/tests/*.test.mjs slack/test.mjs` first.
-2. Create a Slack app from a manifest and use `slack/slack-app-manifest.yaml`.
-3. Install it to your workspace, then issue a Bot User OAuth Token and an App-Level Token with `connections:write`.
-4. Copy `slack/.env.example` to `slack/.env`, fill it in, and start the receiver.
+1. First run the local verification with `npm run test:panel`.
+2. In the Slack app management page, create an app from a manifest in `panel/slack/apps/` (one of the four, such as `agent.yaml`).
+3. Install it to the workspace and issue a Bot User OAuth Token and an App-Level Token with `connections:write`.
+4. Copy `panel/slack/.env.example` to `panel/slack/.env`, fill in the values, and run the receiver.
 
 ```bash
-cd slack
+cd panel/slack
 cp .env.example .env
 set -a; . ./.env; set +a
-node lib/slack-buttons.mjs
+node receiver.mjs
 ```
 
-See [`slack/README.en.md`](./slack/README.en.md) and [`slack/README.md`](./slack/README.md) for details.
+See [`panel/slack/README.md`](./panel/slack/README.md) and [`panel/slack/README.en.md`](./panel/slack/README.en.md) for details.
 
-### Aside status display: `pulse/`
+### Aside status display: `pulse/` and `panel/extension/`
 
 ![aside-kit pulse demo](./assets/pulse-demo.gif)
 
-1. Run `node pulse/test.mjs` and the install dry-run first.
-2. In the Aside Browser extension management page, enable developer mode and load `pulse/extension/` as an unpacked extension.
-3. Register the Native Messaging host with the generated 32-letter extension ID.
-4. Start the local daemon.
+1. First run `npm run test:pulse` and the install dry-run.
+2. In the Aside Browser extension management page, enable developer mode and load `panel/extension/` as an unpacked extension.
+3. Register the Native Messaging host with the generated 32-character extension ID.
+4. Run the local daemon.
 
 ```bash
 cd pulse
-./install.sh --ext-id <32-letter-extension-id>
+./install.sh --ext-id <32-character extension id>
 node daemon/server.mjs
 ```
 
-See [`pulse/README.en.md`](./pulse/README.en.md) and [`pulse/README.md`](./pulse/README.md) for details, including the local database read warning.
+See [`pulse/README.md`](./pulse/README.md) and [`pulse/README.en.md`](./pulse/README.en.md) for details and caveats about reading the local DB.
 
 ## Roadmap
 
-- v1.1 added the selective `"exports"` map, `examples/minimal-bot.mjs`, the `gate` safety primitives, and four Slack upgrades (GET reads, automatic button removal on typed replies, the 450 character root limit, the unified first-line header).
-- Reintroduce experimental Lab plugins 01, 04, and 05 after live Slack workspace verification.
-- Evaluate a Letta bridge as a separate experimental feature.
-- Only three Lab plugins ship today: `02-streaming-plan`, `03-block-kit-demo`, and `06-slash-commands`.
+- v2.0 reorganized the kit into the three axes (`order/`, `pulse/`, `panel/`), removed Python so `order/output.mjs` is the single source of rules, turned cards into always-on built-in parts (`createCards`), and re-stamped the public surface at 20 names.
+- A Letta bridge is being considered as a separate experimental feature.
 
 ## License
 

@@ -1,4 +1,3 @@
-// Outside judge: everything here goes through the package name, exactly like a consumer would.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -9,40 +8,42 @@ import { fileURLToPath } from "node:url";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
-const slackPost = path.join(root, "slack/scripts/slack-post.sh");
+const slackPost = path.join(root, "panel/slack/cli/post.sh");
 const exampleFile = path.join(root, "examples/minimal-bot.mjs");
 
 const EXPECTED_EXPORTS = {
-  "./slack/output": "./slack/output.mjs",
-  "./slack/render": "./slack/render.mjs",
-  "./slack/gate": "./slack/gate.mjs",
-  "./slack/stream": "./slack/stream.mjs",
+  "./order/output": "./order/output.mjs",
   "./pulse/contract": "./pulse/contract.mjs",
+  "./panel/slack/render": "./panel/slack/render.mjs",
+  "./panel/slack/gate": "./panel/slack/gate.mjs",
+  "./panel/slack/stream": "./panel/slack/stream.mjs",
+  "./panel/slack/cards": "./panel/slack/cards.mjs",
   "./package.json": "./package.json",
 };
 
-// The whole public surface. Opening a name is a reviewed change: it has to be added here too.
 const EXPECTED_NAMES = {
-  "aside-kit/slack/output": ["OUTPUT_LIMITS", "composeMessage", "formatHeader", "parseHeader", "validateOutput"],
-  "aside-kit/slack/render": ["renderClosed", "renderMessage"],
-  "aside-kit/slack/gate": ["HaltedError", "createGate", "isValidResponseUrl", "verifyTrace"],
-  "aside-kit/slack/stream": ["setAgentStatus", "streamReply"],
+  "aside-kit/order/output": ["OUTPUT_LIMITS", "composeMessage", "formatHeader", "isComposedMessage", "parseHeader", "validateOutput"],
   "aside-kit/pulse/contract": ["PULSE_CONTRACT", "isStale", "validateSignal", "validateSnapshot"],
+  "aside-kit/panel/slack/render": ["renderClosed", "renderMessage"],
+  "aside-kit/panel/slack/gate": ["HaltedError", "createGate", "isValidResponseUrl", "verifyTrace"],
+  "aside-kit/panel/slack/stream": ["setAgentStatus", "streamPlan", "streamReply"],
+  "aside-kit/panel/slack/cards": ["createCards"],
 };
 
-const NEVER_PUBLIC = ["bindKillSwitch", "bindGate", "api", "GET_METHODS", "rootMax", "loadContracts", "boundUntrusted", "TRACE_GENESIS", "MiniWebSocket", "createKillSwitch", "createTraceSink", "createGateInternal", "extractChoices", "splitThread", "renderUnbuttonedReply", "buildUnbuttonBlocks", "ALLOW_ANY_USER", "allowAnyUser", "isOwner", "ownerId", "resolveStateDir", "streamStructuredChunks"];
+const NEVER_PUBLIC = ["bindKillSwitch", "bindGate", "api", "GET_METHODS", "rootMax", "loadContracts", "boundUntrusted", "TRACE_GENESIS", "MiniWebSocket", "createKillSwitch", "createTraceSink", "createGateInternal", "extractChoices", "splitThread", "renderUnbuttonedReply", "buildUnbuttonBlocks", "ALLOW_ANY_USER", "allowAnyUser", "isOwner", "ownerId", "resolveStateDir", "streamStructuredChunks", "THREAD_MARKER", "parseClosing", "buildApiRequest", "createRegistry", "buildTableBlock", "buildLayoutBlock", "taskUpdateChunk", "feedbackButtonsBlock"];
 
 const postDryRun = (body, env = {}) =>
   spawnSync("bash", [slackPost, "--dry-run", "CTEST"], { input: body, encoding: "utf8", env: { ...process.env, ...env } });
 
-test("package is v1.1.0, dependency-free, and exports exactly the five curated subpaths", () => {
-  assert.equal(pkg.version, "1.1.0");
+test("package is v2.0.0, dependency-free, and exports exactly the six curated subpaths", () => {
+  assert.equal(pkg.version, "2.0.0");
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.devDependencies, undefined);
   assert.deepEqual(pkg.exports, EXPECTED_EXPORTS);
-  assert.equal(Object.keys(pkg.exports).filter((key) => key !== "./package.json").length, 5);
-  assert.match(pkg.scripts.test, /test:slack/);
+  assert.equal(Object.keys(pkg.exports).filter((key) => key !== "./package.json").length, 6);
+  assert.match(pkg.scripts.test, /test:order/);
   assert.match(pkg.scripts.test, /test:pulse/);
+  assert.match(pkg.scripts.test, /test:panel/);
   assert.match(pkg.scripts.test, /test:public/);
 });
 
@@ -52,47 +53,43 @@ test("one Node floor: engines, the CI matrix minimum and every README agree", ()
   const ci = readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8");
   const matrix = ci.match(/node-version:\s*\[([^\]]+)\]/)[1].split(",").map(Number);
   assert.equal(Math.min(...matrix), floor);
-  for (const file of ["README.md", "README.en.md", "slack/README.md", "slack/README.en.md", "pulse/README.md", "pulse/README.en.md"]) {
+  for (const file of ["README.md", "README.en.md", "panel/slack/README.md", "panel/slack/README.en.md", "pulse/README.md", "pulse/README.en.md"]) {
     const text = readFileSync(path.join(root, file), "utf8");
     assert.ok(text.includes(`Node.js ${floor}`), `${file} should state Node.js ${floor}`);
     assert.doesNotMatch(text, /Node(\.js)? ?1\d\b/, file);
   }
 });
 
-test("B5: the exact export-key snapshot of every subpath, about 17 names in all", async () => {
+test("B5: the exact export-key snapshot of every subpath, 20 names in all", async () => {
   let total = 0;
   for (const [specifier, names] of Object.entries(EXPECTED_NAMES)) {
     const mod = await import(specifier);
     assert.deepEqual(Object.keys(mod).sort(), names, specifier);
     total += names.length;
   }
-  assert.equal(total, 17);
+  assert.equal(total, 20);
   const everything = new Set((await Promise.all(Object.keys(EXPECTED_NAMES).map((specifier) => import(specifier)))).flatMap((mod) => Object.keys(mod)));
   for (const name of NEVER_PUBLIC) assert.equal(everything.has(name), false, `${name} must stay internal`);
 });
 
-test("B5: facade files list their names one by one, with no export-star", () => {
-  for (const file of ["slack/output.mjs", "slack/render.mjs", "slack/gate.mjs", "slack/stream.mjs", "pulse/contract.mjs"]) {
-    const code = readFileSync(path.join(root, file), "utf8").replace(/\/\/.*$/gm, "");
+test("B5: the public modules list their names one by one, with no export-star", () => {
+  for (const file of ["order/output.mjs", "pulse/contract.mjs", "panel/slack/render.mjs", "panel/slack/gate.mjs", "panel/slack/stream.mjs", "panel/slack/cards.mjs"]) {
+    const code = readFileSync(path.join(root, file), "utf8");
     assert.equal(/export\s*\*/.test(code), false, `${file} must not use export *`);
-    assert.match(code, /export \{ [A-Za-z_, ]+ \} from "\.\/lib\//, file);
   }
 });
 
 test("B5: internal files and the removed umbrella and receiver paths fail with ERR_PACKAGE_PATH_NOT_EXPORTED", async () => {
   for (const specifier of [
     "aside-kit/slack",
-    "aside-kit/slack/receiver",
-    "aside-kit/slack/lib/state-dir.mjs",
-    "aside-kit/slack/lib/slack-buttons.mjs",
-    "aside-kit/slack/lib/gate.mjs",
-    "aside-kit/slack/lib/output.mjs",
-    "aside-kit/slack/lib/render.mjs",
-    "aside-kit/slack/lib/slack-stream.mjs",
-    "aside-kit/slack/lib/owner-check.mjs",
-    "aside-kit/slack/lab/registry.mjs",
-    "aside-kit/pulse/lib/contract.mjs",
+    "aside-kit/order",
+    "aside-kit/panel",
+    "aside-kit/panel/slack/receiver",
+    "aside-kit/panel/slack/receiver.mjs",
+    "aside-kit/panel/slack/cards/plan.mjs",
+    "aside-kit/panel/slack/cli/slack.mjs",
     "aside-kit/pulse/daemon/auth.mjs",
+    "aside-kit/pulse/daemon/sessions.mjs",
   ]) {
     await assert.rejects(import(specifier), (error) => error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED", specifier);
   }
@@ -111,7 +108,7 @@ test("S6: examples/minimal-bot.mjs is the real flow in 25 lines, offline, with 3
   const source = readFileSync(exampleFile, "utf8");
   const lines = source.trimEnd().split("\n");
   assert.ok(lines.length <= 25, `example has ${lines.length} lines`);
-  assert.deepEqual([...source.matchAll(/from "(aside-kit[^"]*)"/g)].map((match) => match[1]).sort(), ["aside-kit/slack/gate", "aside-kit/slack/output", "aside-kit/slack/render"]);
+  assert.deepEqual([...source.matchAll(/from "(aside-kit[^"]*)"/g)].map((match) => match[1]).sort(), ["aside-kit/order/output", "aside-kit/panel/slack/gate", "aside-kit/panel/slack/render"]);
   assert.equal(/from "\.\.?\//.test(source), false, "example must not use relative imports");
   for (const line of lines) {
     assert.ok(line.length <= 120, `no folded line: ${line.slice(0, 40)}`);
@@ -130,7 +127,7 @@ test("the example also runs from outside the repo through a node_modules link, t
     const run = spawnSync(process.execPath, ["app.mjs"], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /after halt: halted/);
-    const reach = spawnSync(process.execPath, ["--input-type=module", "-e", 'await import("aside-kit/slack/lib/gate.mjs")'], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
+    const reach = spawnSync(process.execPath, ["--input-type=module", "-e", 'await import("aside-kit/panel/slack/receiver.mjs")'], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
     assert.match(reach.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -138,8 +135,8 @@ test("the example also runs from outside the repo through a node_modules link, t
 });
 
 test("the public path to Slack runs through the editorial rules: composeMessage, then renderMessage, nothing else", async () => {
-  const { composeMessage } = await import("aside-kit/slack/output");
-  const { renderMessage, renderClosed } = await import("aside-kit/slack/render");
+  const { composeMessage } = await import("aside-kit/order/output");
+  const { renderMessage, renderClosed } = await import("aside-kit/panel/slack/render");
   assert.throws(() => renderMessage("**demo / raw**\n\nbody\n\nAll set."), TypeError);
   assert.throws(() => composeMessage({ owner: "demo", task: "no closing", body: "hi" }), (error) => error.code === "ERR_OUTPUT_MISSING_CLOSING");
   const message = composeMessage({ owner: "demo", task: "public flow", body: "Fine?", closing: "All set." });
@@ -148,9 +145,9 @@ test("the public path to Slack runs through the editorial rules: composeMessage,
 });
 
 test("B4: trace claims through the package name: in-place edits are caught, truncation needs the anchor", async () => {
-  const { createGate, verifyTrace } = await import("aside-kit/slack/gate");
-  const { composeMessage } = await import("aside-kit/slack/output");
-  const { renderMessage } = await import("aside-kit/slack/render");
+  const { createGate, verifyTrace } = await import("aside-kit/panel/slack/gate");
+  const { composeMessage } = await import("aside-kit/order/output");
+  const { renderMessage } = await import("aside-kit/panel/slack/render");
   const dir = mkdtempSync(path.join(os.tmpdir(), "aside-kit-public-"));
   try {
     const gate = createGate({ ownerId: "UOWNER", stateDir: dir });
@@ -189,7 +186,7 @@ test("the pulse contract loads by package name and keeps its two layers apart", 
 });
 
 test("450 character root gate: the CLI and the library agree, with ===THREAD=== guidance", async () => {
-  const { validateOutput } = await import("aside-kit/slack/output");
+  const { validateOutput } = await import("aside-kit/order/output");
   const header = "**demo / long post**\n\n";
   const relaxed = { requireClosing: false };
   const long = `${header}${"가".repeat(440)}`;
@@ -213,7 +210,7 @@ test("450 character root gate: the CLI and the library agree, with ===THREAD=== 
   assert.equal(split.status, 0, split.stderr);
   assert.equal(JSON.parse(split.stdout).replies.length, 1);
 
-  assert.equal(postDryRun(long, { SLACK_POST_MAX_ROOT: "600" }).status, 0, "the CLI may raise its own limit through the environment");
+  assert.equal(postDryRun(long, { SLACK_POST_MAX_ROOT: "600" }).status, 2, "the SLACK_POST_MAX_ROOT bypass no longer works");
   assert.equal(validateOutput(long, { ...relaxed, maxRoot: 600 }).ok, true);
   const saved = process.env.SLACK_POST_MAX_ROOT;
   process.env.SLACK_POST_MAX_ROOT = "600";
@@ -223,7 +220,7 @@ test("450 character root gate: the CLI and the library agree, with ===THREAD=== 
     if (saved === undefined) delete process.env.SLACK_POST_MAX_ROOT;
     else process.env.SLACK_POST_MAX_ROOT = saved;
   }
-  assert.equal(postDryRun(long, { SLACK_POST_ALLOW_LONG: "1" }).status, 0);
+  assert.equal(postDryRun(long, { SLACK_POST_ALLOW_LONG: "1" }).status, 2, "the SLACK_POST_ALLOW_LONG bypass no longer works");
 
   const url = `https://example.com/${"a".repeat(400)}`;
   assert.equal(postDryRun(`${header}[one](${url}) and [two](${url})`).status, 0);
@@ -233,8 +230,8 @@ test("450 character root gate: the CLI and the library agree, with ===THREAD=== 
   assert.equal(validateOutput(`${header}one\n\n---\n\ntwo`, relaxed).errors[0].code, "horizontal_rule");
 });
 
-test("**owner / task** headers parse in output.mjs and satisfy REQUIRE_HEADER in slack_cli.py", async () => {
-  const { formatHeader, parseHeader, validateOutput } = await import("aside-kit/slack/output");
+test("**owner / task** headers parse in output.mjs and satisfy REQUIRE_HEADER in the Node CLI", async () => {
+  const { formatHeader, parseHeader, validateOutput } = await import("aside-kit/order/output");
   const text = `${formatHeader("billing", "invoice export")}Exported 12 invoices.\n\nAll set.`;
   assert.equal(parseHeader(text).bare, "billing / invoice export");
   assert.equal(validateOutput(text).ok, true);
@@ -246,7 +243,7 @@ test("**owner / task** headers parse in output.mjs and satisfy REQUIRE_HEADER in
 });
 
 test("output rules document the unified header, closing signals and 450 gate in both languages", () => {
-  for (const file of ["slack/prompt/slack-output-rules.md", "slack/prompt/slack-output-rules.ko.md"]) {
+  for (const file of ["order/output.md", "order/output.ko.md"]) {
     const rules = readFileSync(path.join(root, file), "utf8");
     for (const needle of [file.endsWith(".ko.md") ? "**주인 / 작업명**" : "**owner / task**", "All set.", "Handed off.", "Waiting on", "450", "===THREAD==="]) {
       assert.ok(rules.includes(needle), `${file} should mention ${needle}`);

@@ -1,0 +1,305 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createMeasurer, evaluateBatteryAutoSleep, validatePrefs, DEFAULT_PREFS } from '../../pulse/daemon/measure.mjs';
+
+function tempState() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aside-pulse-power-test-'));
+  return {
+    root,
+    stateDir: path.join(root, 'state'),
+    homeDir: path.join(root, 'home'),
+    cleanup() { fs.rmSync(root, { recursive: true, force: true }); }
+  };
+}
+
+function batteryStdout(source, pct) {
+  if (source === 'ac') return `Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t${pct}%; charging; 0:30 remaining present: true\n`;
+  return `Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t${pct}%; discharging; 2:00 remaining present: true\n`;
+}
+
+function makeHarness({ source = 'battery', pct = 68, sudoOk = false } = {}) {
+  const t = tempState();
+  fs.mkdirSync(t.homeDir, { recursive: true });
+  const sudoCalls = [];
+  const spawnCalls = [];
+  const killed = [];
+  let pidAliveValue = false;
+  const execFileAsync = async (bin, args) => {
+    if (bin === '/usr/bin/pmset' && args.includes('batt')) return { stdout: batteryStdout(source, pct), stderr: '' };
+    if (bin === '/usr/bin/pmset') return { stdout: 'System-wide power settings:\n SleepDisabled\t\t0\n', stderr: '' };
+    if (bin === '/usr/bin/sudo') {
+      sudoCalls.push(args);
+      if (sudoOk) return { stdout: '', stderr: '' };
+      const err = new Error('password required');
+      err.code = 1;
+      throw err;
+    }
+    throw new Error(`unexpected command: ${bin}`);
+  };
+  const measurer = createMeasurer({
+    homeDir: t.homeDir,
+    stateDir: t.stateDir,
+    execFileAsync,
+    measureAsideRunning: async () => true,
+    measureOffline: async () => false,
+    readDefaults: async () => ({ theme: 'dark' }),
+    spawnFn: (bin, args) => {
+      spawnCalls.push([bin, args]);
+      pidAliveValue = true;
+      return { pid: 321123, unref() {} };
+    },
+    pidAlive: () => pidAliveValue,
+    caffeinateProcessMatches: () => pidAliveValue,
+    killProcess: (pid, signal) => {
+      killed.push([pid, signal]);
+      pidAliveValue = false;
+    }
+  });
+  return { ...t, measurer, sudoCalls, spawnCalls, killed };
+}
+
+test('prefs validation accepts only the approved values', () => {
+  assert.equal(validatePrefs(DEFAULT_PREFS).ok, true);
+  assert.equal(validatePrefs({ lowBattery: 15, routineLimit: 3, showHotspot: true }).ok, false);
+  assert.equal(validatePrefs({ lowBattery: 20, routineLimit: 4, showHotspot: true }).ok, false);
+  assert.equal(validatePrefs({ lowBattery: 20, routineLimit: 3, showHotspot: 'yes' }).ok, false);
+});
+
+test('battery warning and auto-sleep boundaries are exact', () => {
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'battery', batteryPct: 25, lowBattery: 20 }), { lowBatteryWarning: true, autoSleep: false });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'battery', batteryPct: 26, lowBattery: 20 }), { lowBatteryWarning: false, autoSleep: false });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'battery', batteryPct: 20, lowBattery: 20 }), { lowBatteryWarning: true, autoSleep: true });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'battery', batteryPct: 5, lowBattery: 0 }), { lowBatteryWarning: true, autoSleep: false });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'battery', batteryPct: 1, lowBattery: 0 }), { lowBatteryWarning: true, autoSleep: false });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: true, powerSource: 'ac', batteryPct: 1, lowBattery: 20 }), { lowBatteryWarning: false, autoSleep: false });
+  assert.deepEqual(evaluateBatteryAutoSleep({ awake: false, powerSource: 'battery', batteryPct: 1, lowBattery: 20 }), { lowBatteryWarning: false, autoSleep: false });
+});
+
+test('snapshot persists prefs and automatically transitions to sleep at the configured boundary', async () => {
+  const h = makeHarness({ pct: 20 });
+  try {
+    assert.deepEqual(h.measurer.loadPrefs(), DEFAULT_PREFS);
+    const prefs = h.measurer.writePrefs({ routineLimit: 5, showHotspot: false });
+    assert.deepEqual(prefs, { lowBattery: 20, routineLimit: 5, showHotspot: false });
+    assert.equal(fs.statSync(path.join(h.stateDir, 'prefs.json')).mode & 0o777, 0o600);
+    assert.throws(() => h.measurer.writePrefs({ lowBattery: 15 }), /invalid prefs/);
+
+    await h.measurer.setAwake('awake');
+    const snapshot = await h.measurer.getSnapshot();
+    assert.equal(snapshot.awake.mode, 'sleep');
+    assert.equal(snapshot.facts.autoSlept, true);
+    assert.equal(snapshot.facts.lowBatteryWarning, false);
+    assert.equal(snapshot.prefs.routineLimit, 5);
+    assert.equal(snapshot.prefs.showHotspot, false);
+    assert.deepEqual(h.killed, [[321123, 'SIGTERM']]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('offline and hotspot measurements are injectable and fall back cleanly', async () => {
+  const h = makeHarness({ pct: 68 });
+  try {
+    const offlineMeasurer = createMeasurer({
+      homeDir: h.homeDir,
+      stateDir: path.join(h.root, 'offline-state'),
+      execFileAsync: async () => { throw new Error('unavailable'); },
+      measureAsideRunning: async () => true,
+      measureOffline: async () => true,
+      measureHotspot: async () => ({ state: 'ready', name: 'test-device' }),
+      readDefaults: async () => ({ theme: 'light' })
+    });
+    const injected = await offlineMeasurer.getSnapshot();
+    assert.equal(injected.facts.offline, true);
+    assert.deepEqual(injected.facts.hotspot, { state: 'ready', name: 'test-device' });
+
+    const fallback = await h.measurer.getSnapshot();
+    assert.equal(fallback.facts.offline, false);
+    assert.deepEqual(fallback.facts.hotspot, { state: 'none', name: null });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('the full power driver uses pmset plus caffeinate -d when passwordless pmset is available', async () => {
+  const h = makeHarness({ sudoOk: true });
+  try {
+    await h.measurer.setAwake('awake');
+    assert.deepEqual(h.sudoCalls[0], ['-n', '/usr/bin/pmset', '-a', 'disablesleep', '1']);
+    assert.deepEqual(h.spawnCalls[0], ['/usr/bin/caffeinate', ['-d']]);
+    await h.measurer.setAwake('sleep');
+    assert.deepEqual(h.sudoCalls[1], ['-n', '/usr/bin/pmset', '-a', 'disablesleep', '0']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('the fallback power driver uses caffeinate -di when passwordless pmset is unavailable', async () => {
+  const h = makeHarness({ sudoOk: false });
+  try {
+    await h.measurer.setAwake('awake');
+    assert.deepEqual(h.spawnCalls[0], ['/usr/bin/caffeinate', ['-di']]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+function makeHotspotHarness({ joinStdout = '', disconnectStdout = '', statusStdout = 'not json' } = {}) {
+  const t = tempState();
+  fs.mkdirSync(t.homeDir, { recursive: true });
+  fs.mkdirSync(t.stateDir, { recursive: true });
+  const helperPath = path.join(t.stateDir, 'pulse-macos');
+  fs.writeFileSync(helperPath, '');
+  const helperCalls = [];
+  let scutilCalls = 0;
+  const execFileAsync = async (bin, args, opts) => {
+    if (bin === helperPath) {
+      helperCalls.push({ args: [...args], timeout: opts?.timeout });
+      const action = args[0];
+      if (action === 'hotspot-join') return { stdout: joinStdout, stderr: '' };
+      if (action === 'hotspot-disconnect') return { stdout: disconnectStdout, stderr: '' };
+      if (action === 'hotspot-status') return { stdout: statusStdout, stderr: '' };
+      if (action === 'power-info') return { stdout: '{"lidClosed":false,"externalDisplay":false,"idleSeconds":0}', stderr: '' };
+      return { stdout: '', stderr: '' };
+    }
+    if (bin === '/usr/sbin/scutil') {
+      scutilCalls += 1;
+      return { stdout: 'Reachable\n', stderr: '' };
+    }
+    if (bin === '/usr/bin/pmset' && args.includes('batt')) return { stdout: batteryStdout('ac', 100), stderr: '' };
+    if (bin === '/usr/bin/pmset') return { stdout: 'System-wide power settings:\n SleepDisabled\t\t0\n', stderr: '' };
+    throw new Error(`unexpected command: ${bin}`);
+  };
+  const measurer = createMeasurer({
+    homeDir: t.homeDir,
+    stateDir: t.stateDir,
+    execFileAsync,
+    measureAsideRunning: async () => true,
+    readDefaults: async () => ({ theme: 'dark' })
+  });
+  return { ...t, measurer, helperCalls, scutilCount: () => scutilCalls };
+}
+
+test('hotspot join seeds the cache from helper stdout so the next snapshot never flashes none', async () => {
+  const h = makeHotspotHarness({ joinStdout: '{"ok":true,"state":"connected","name":"test-phone"}\n' });
+  try {
+    const before = await h.measurer.getSnapshot();
+    assert.deepEqual(before.facts.hotspot, { state: 'none', name: null });
+    const scutilBefore = h.scutilCount();
+
+    const result = await h.measurer.hotspotJoin();
+    assert.equal(result.ok, true);
+    assert.equal(result.action, 'join');
+    assert.deepEqual(result.hotspot, { state: 'connected', name: 'test-phone' });
+
+    const after = await h.measurer.getSnapshot();
+    assert.deepEqual(after.facts.hotspot, { state: 'connected', name: 'test-phone' });
+    assert.ok(h.scutilCount() > scutilBefore, 'offline cache is reset so reachability is re-checked');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('hotspot disconnect seeds the cache from helper stdout so the next snapshot is ready', async () => {
+  const h = makeHotspotHarness({ disconnectStdout: '{"ok":true,"state":"ready","name":"test-phone"}\n' });
+  try {
+    const result = await h.measurer.hotspotDisconnect();
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.hotspot, { state: 'ready', name: 'test-phone' });
+
+    const after = await h.measurer.getSnapshot();
+    assert.deepEqual(after.facts.hotspot, { state: 'ready', name: 'test-phone' });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('hotspot action falls back to hotspot-status when stdout lacks a valid state', async () => {
+  const h = makeHotspotHarness({
+    joinStdout: '{"ok":true}\n',
+    statusStdout: '{"state":"connected","name":"test-phone"}\n'
+  });
+  try {
+    const result = await h.measurer.hotspotJoin();
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.hotspot, { state: 'connected', name: 'test-phone' });
+    assert.ok(h.helperCalls.some((c) => c.args[0] === 'hotspot-status' && c.timeout === 4000));
+
+    const after = await h.measurer.getSnapshot();
+    assert.deepEqual(after.facts.hotspot, { state: 'connected', name: 'test-phone' });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('hotspot helper timeouts are 25s for join and 10s for disconnect', async () => {
+  const h = makeHotspotHarness({
+    joinStdout: '{"ok":true,"state":"connected","name":"test-phone"}\n',
+    disconnectStdout: '{"ok":true,"state":"none","name":null}\n'
+  });
+  try {
+    await h.measurer.hotspotJoin();
+    await h.measurer.hotspotDisconnect();
+    const join = h.helperCalls.find((c) => c.args[0] === 'hotspot-join');
+    const disconnect = h.helperCalls.find((c) => c.args[0] === 'hotspot-disconnect');
+    assert.equal(join.timeout, 25000);
+    assert.equal(disconnect.timeout, 10000);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('native host uses a 30s default timeout for hotspot endpoints', async () => {
+  const source = fs.readFileSync(new URL('../../pulse/host.mjs', import.meta.url), 'utf8');
+  assert.ok(source.includes("'/v1/hotspot/') ? 30_000"), 'hotspot endpoints use a 30s default timeout');
+});
+
+test('maybeDimDisplay dims when lid is closed without external display, skips external display, and undims on input', async () => {
+  const t = tempState();
+  fs.mkdirSync(t.homeDir, { recursive: true });
+  let powerInfo = { lidClosed: true, externalDisplay: false, idleSeconds: 0 };
+  let sleepMin = 0;
+  let dims = 0;
+  let undims = 0;
+  const measurer = createMeasurer({
+    homeDir: t.homeDir,
+    stateDir: t.stateDir,
+    execFileAsync: async (bin, args) => {
+      if (bin === '/usr/bin/pmset' && args.includes('batt')) return { stdout: batteryStdout('battery', 80), stderr: '' };
+      if (bin === '/usr/bin/pmset') return { stdout: 'System-wide power settings:\n SleepDisabled\t\t1\n', stderr: '' };
+      throw new Error(`unexpected ${bin}`);
+    },
+    measureAsideRunning: async () => true,
+    measureOffline: async () => false,
+    readDefaults: async () => ({ theme: 'dark' }),
+    measurePowerInfo: async () => powerInfo,
+    measureDisplaySleepMinutes: async () => sleepMin,
+    dimDisplay: async () => { dims += 1; return true; },
+    undimDisplay: async () => { undims += 1; return true; }
+  });
+  try {
+    const lidClosedSnap = await measurer.getSnapshot();
+    assert.equal(lidClosedSnap.facts.displayDimmed, true);
+    assert.equal(dims, 1);
+
+    powerInfo = { lidClosed: true, externalDisplay: true, idleSeconds: 0 };
+    const externalDisplaySnap = await measurer.getSnapshot();
+    assert.equal(externalDisplaySnap.facts.displayDimmed, false);
+
+    powerInfo = { lidClosed: false, externalDisplay: false, idleSeconds: 200 };
+    sleepMin = 3;
+    const idleDimSnap = await measurer.getSnapshot();
+    assert.equal(idleDimSnap.facts.displayDimmed, true);
+    assert.equal(dims, 2);
+
+    powerInfo = { lidClosed: false, externalDisplay: false, idleSeconds: 0.1 };
+    const wakeSnap = await measurer.getSnapshot();
+    assert.equal(wakeSnap.facts.displayDimmed, false);
+    assert.equal(undims, 1);
+  } finally {
+    t.cleanup();
+  }
+});

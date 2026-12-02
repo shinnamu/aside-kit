@@ -43,8 +43,8 @@ const allowedSlackIds = new Set(["C0123456789", "U0123456789", "D0123456789", "A
 const emailPattern = /[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
 
 function trackedFiles() {
-  const output = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" });
-  return output.split("\0").filter(Boolean);
+  const output = execFileSync("git", ["ls-files", "-z", "-co", "--exclude-standard"], { cwd: root, encoding: "utf8" });
+  return [...new Set(output.split("\0").filter(Boolean))];
 }
 
 function textFrom(file) {
@@ -110,4 +110,4 @@ if (hits.length) {
   console.error(`privacy gate: ${hits.length} hit(s)`);
   process.exit(1);
 }
-console.log(`privacy gate: 0 hits across ${scanned} tracked text files`);
+console.log(`privacy gate: 0 hits across ${scanned} text files`);

@@ -1,10 +1,9 @@
-// 30-second consumer proof: only public aside-kit subpaths, no network, no tokens.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { composeMessage } from "aside-kit/slack/output";
-import { renderMessage } from "aside-kit/slack/render";
-import { createGate } from "aside-kit/slack/gate";
+import { composeMessage } from "aside-kit/order/output";
+import { renderMessage } from "aside-kit/panel/slack/render";
+import { createGate } from "aside-kit/panel/slack/gate";
 
 const gate = createGate({ ownerId: "U_OWNER", stateDir: mkdtempSync(join(tmpdir(), "aside-kit-bot-")) });
 const msg = composeMessage({ owner: "demo", task: "minimal bot", body: "Ship the change?",

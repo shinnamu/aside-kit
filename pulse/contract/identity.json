@@ -1,0 +1,12 @@
+{
+  "displayName": "aside-pulse",
+  "signalLayer": "1-bit",
+  "bundleId": "com.asidepulse.host",
+  "nativeHostName": "com.asidepulse.host",
+  "notifyKey": "com.asidepulse.changed",
+  "daemonHost": "127.0.0.1",
+  "daemonPort": 24719,
+  "stateDir": "~/.local/state/aside-pulse",
+  "routinesDbPath": "~/.aside/u/0/state.db",
+  "awakeNotifyKey": "com.asidepulse.awake.changed"
+}

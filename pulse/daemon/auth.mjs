@@ -7,7 +7,6 @@ export function ensureStateDir(stateDir) {
   try {
     fs.chmodSync(stateDir, 0o700);
   } catch {
-    // ignore if owned by another user
   }
   return stateDir;
 }
@@ -20,7 +19,6 @@ export function atomicWriteFileSync(filePath, content, mode = 0o600) {
   try {
     fs.chmodSync(tmpPath, mode);
   } catch {
-    // ignore
   }
   fs.renameSync(tmpPath, filePath);
 }
@@ -34,7 +32,6 @@ export function loadOrCreateToken(stateDir) {
       try {
         fs.chmodSync(tokenPath, 0o600);
       } catch {
-        // ignore
       }
       return existing;
     }

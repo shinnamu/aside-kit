@@ -5,14 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFileSync, ensureStateDir } from './auth.mjs';
+import { createSessions, sessionDirsFromEnv } from './sessions.mjs';
 
 const defaultExecFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONTRACTS_DIR = path.resolve(__dirname, '..', 'contracts');
+const CONTRACTS_DIR = path.resolve(__dirname, '..', 'contract');
 
 export const VALID_MODES = Object.freeze(['aside_awake', 'agent_working']);
 export const VALID_INDICATE = Object.freeze(['on', 'off', 'clear']);
-export const VALID_WORKMODES = Object.freeze(['awake', 'sleep']);
+export const VALID_AWAKE_MODES = Object.freeze(['awake', 'sleep']);
 
 export function parsePmsetBatt(stdout) {
   const text = String(stdout ?? '');
@@ -36,6 +37,33 @@ export function parsePmsetBatt(stdout) {
   const remaining = remMatch ? remMatch[1] : null;
 
   return { source, percent, state, remaining };
+}
+
+export const DEFAULT_PREFS = Object.freeze({ lowBattery: 20, routineLimit: 3, showHotspot: true });
+
+export function validatePrefs(value) {
+  const errors = [];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, errors: ['prefs must be an object'] };
+  }
+  if (![0, 10, 20, 30].includes(value.lowBattery)) errors.push('lowBattery must be one of 0, 10, 20, 30');
+  if (![1, 3, 5, 10].includes(value.routineLimit)) errors.push('routineLimit must be one of 1, 3, 5, 10');
+  if (typeof value.showHotspot !== 'boolean') errors.push('showHotspot must be a boolean');
+  return { ok: errors.length === 0, errors };
+}
+
+export function evaluateBatteryAutoSleep({ awake, powerSource, batteryPct, lowBattery }) {
+  if (powerSource === 'ac') return { lowBatteryWarning: false, autoSleep: false };
+  if (!awake || powerSource !== 'battery' || typeof batteryPct !== 'number') {
+    return { lowBatteryWarning: false, autoSleep: false };
+  }
+  if (lowBattery === 0) {
+    return { lowBatteryWarning: batteryPct <= 5, autoSleep: false };
+  }
+  return {
+    lowBatteryWarning: batteryPct <= lowBattery + 5,
+    autoSleep: batteryPct <= lowBattery
+  };
 }
 
 export function expandHome(filePath, homeDir = os.homedir()) {
@@ -73,10 +101,10 @@ export function createMeasurer(options = {}) {
     options.stateDir ??
     process.env.ASIDE_PULSE_STATE_DIR ??
     expandHome(identityContract.stateDir, homeDir);
-  const workmodeCommand =
-    options.workmodeCommand !== undefined
-      ? options.workmodeCommand
-      : process.env.ASIDE_WORKMODE_CMD ?? null;
+  const awakeCommand =
+    options.awakeCommand !== undefined
+      ? options.awakeCommand
+      : process.env.ASIDE_AWAKE_CMD ?? null;
   const execFileAsync = options.execFileAsync ?? defaultExecFileAsync;
   const spawnFn = options.spawnFn ?? spawn;
   const killProcess = options.killProcess ?? ((pid, signal) => process.kill(pid, signal));
@@ -94,16 +122,30 @@ export function createMeasurer(options = {}) {
     options.caffeinateProcessMatches ??
     (async (pid) => {
       const res = await runCmd('/bin/ps', ['-p', String(pid), '-o', 'args='], 1000);
-      return res.ok && res.stdout.includes('caffeinate') && res.stdout.includes('-di');
+      return res.ok && res.stdout.includes('caffeinate') && /(?:^|\s)-[a-z]*d[a-z]*(?:\s|$)/.test(res.stdout);
     });
   const now = options.now ?? (() => new Date());
+  const sessionsReader = options.sessionsReader ?? createSessions({
+    dirs: options.sessionDirs ?? sessionDirsFromEnv(),
+    now: () => now().getTime()
+  });
   const externalCacheTtlMs = options.externalCacheTtlMs ?? 5000;
+  const hotspotCacheTtlMs = options.hotspotCacheTtlMs ?? 15_000;
 
   const modePath = path.join(stateDir, 'mode.json');
   const caffeinatePidPath = path.join(stateDir, 'caffeinate.pid');
-  const requestedWorkmodePath = path.join(stateDir, 'workmode.json');
+  const requestedAwakePath = path.join(stateDir, 'awake.json');
+  const prefsPath = options.prefsPath ?? path.join(stateDir, 'prefs.json');
+  const helperPath = options.helperPath ?? path.join(stateDir, 'pulse-macos');
+  const dimmedPath =
+    options.dimmedStatePath ??
+    process.env.ASIDE_PULSE_DIMMED_PATH ??
+    path.join(stateDir, 'dimmed.json');
 
   let defaultsCache = null;
+  let offlineCache = null;
+  let hotspotCache = null;
+  let hotspotRefresh = null;
 
   async function runCmd(bin, args, timeout = 1500) {
     try {
@@ -155,22 +197,56 @@ export function createMeasurer(options = {}) {
     return payload;
   }
 
-  function readRequestedWorkmode() {
+  function readRequestedAwake() {
     try {
-      const parsed = JSON.parse(fs.readFileSync(requestedWorkmodePath, 'utf8'));
-      return VALID_WORKMODES.includes(parsed?.mode) ? parsed.mode : null;
+      const parsed = JSON.parse(fs.readFileSync(requestedAwakePath, 'utf8'));
+      return VALID_AWAKE_MODES.includes(parsed?.mode) ? parsed.mode : null;
     } catch {
       return null;
     }
   }
 
-  function writeRequestedWorkmode(mode) {
+  function writeRequestedAwake(mode) {
     ensureStateDir(stateDir);
     atomicWriteFileSync(
-      requestedWorkmodePath,
+      requestedAwakePath,
       `${JSON.stringify({ mode, updatedAt: now().toISOString() }, null, 2)}\n`,
       0o600
     );
+  }
+
+  function loadPrefs() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+      const candidate = {
+        lowBattery: parsed?.lowBattery,
+        routineLimit: parsed?.routineLimit,
+        showHotspot: parsed?.showHotspot
+      };
+      if (validatePrefs(candidate).ok) return candidate;
+    } catch {
+    }
+    return { ...DEFAULT_PREFS };
+  }
+
+  function writePrefs(patch) {
+    const current = loadPrefs();
+    const next = { ...current };
+    for (const key of ['lowBattery', 'routineLimit', 'showHotspot']) {
+      if (patch && Object.hasOwn(patch, key)) next[key] = patch[key];
+    }
+    const check = validatePrefs(next);
+    if (!check.ok) throw invalidError(`invalid prefs: ${check.errors.join('; ')}`, 400);
+    ensureStateDir(stateDir);
+    atomicWriteFileSync(prefsPath, `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    invalidateCache();
+    return next;
+  }
+
+  function normalizeHotspot(value) {
+    const state = ['none', 'ready', 'waking', 'connected'].includes(value?.state) ? value.state : 'none';
+    const name = typeof value?.name === 'string' && value.name.length > 0 ? value.name : null;
+    return { state, name };
   }
 
   function measureSlackConnected() {
@@ -190,7 +266,6 @@ export function createMeasurer(options = {}) {
         }
       }
     } catch {
-      // fall through
     }
     const chPath = path.join(homeDir, '.aside', 'u', '0', 'ch.json');
     try {
@@ -206,34 +281,7 @@ export function createMeasurer(options = {}) {
   }
 
   function measureAgents() {
-    const jobsPath = path.join(homeDir, '.local', 'state', 'worker', 'jobs.tsv');
-    let content;
-    try {
-      content = fs.readFileSync(jobsPath, 'utf8');
-    } catch {
-      return 0;
-    }
-    const seen = new Set();
-    const nowMs = now().getTime();
-    let count = 0;
-    for (const line of content.split('\n')) {
-      if (!line) continue;
-      const cols = line.split('\t');
-      if (cols.length < 4) continue;
-      const dir = cols[3].trim();
-      if (!dir || seen.has(dir)) continue;
-      seen.add(dir);
-      const statusPath = path.join(dir, 'status.json');
-      try {
-        const stat = fs.statSync(statusPath);
-        if (nowMs - stat.mtimeMs >= 180_000) continue;
-        const obj = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-        if (obj?.state === 'working') count += 1;
-      } catch {
-        // ignore missing or unreadable status files
-      }
-    }
-    return count;
+    return sessionsReader.read().counts.working;
   }
 
   async function measurePmsetSleepDisabled() {
@@ -258,21 +306,17 @@ export function createMeasurer(options = {}) {
   }
 
   function measureDisplayDimmed() {
-    const dimmedPath =
-      options.dimmedStatePath ??
-      process.env.ASIDE_PULSE_DIMMED_PATH ??
-      path.join(stateDir, 'dimmed.json');
     const envMaxAge = Number(process.env.ASIDE_PULSE_DIMMED_MAX_AGE_MS);
     const maxAgeMs =
       options.dimmedMaxAgeMs ??
-      (Number.isFinite(envMaxAge) && envMaxAge > 0 ? envMaxAge : 600_000);
+      (Number.isFinite(envMaxAge) && envMaxAge > 0 ? envMaxAge : null);
     try {
       const parsed = JSON.parse(fs.readFileSync(dimmedPath, 'utf8'));
       if (parsed?.dimmed !== true) return false;
-      // A stale dimmed file must never pin the status at Active · Dimmed:
-      // the writer is expected to refresh it while the display stays dimmed.
-      const ageMs = now().getTime() - fs.statSync(dimmedPath).mtimeMs;
-      if (ageMs > maxAgeMs) return false;
+      if (maxAgeMs !== null) {
+        const ageMs = now().getTime() - fs.statSync(dimmedPath).mtimeMs;
+        if (ageMs > maxAgeMs) return false;
+      }
       return true;
     } catch {
       return false;
@@ -298,14 +342,213 @@ export function createMeasurer(options = {}) {
       try {
         fs.rmSync(caffeinatePidPath, { force: true });
       } catch {
-        // ignore stale pid cleanup failure
       }
     }
     return alive && matches;
   }
 
   async function measureAsideRunning() {
-    return pgrepExists(['-f', 'Aside.app/Contents/MacOS/Aside']);
+    if (typeof options.measureAsideRunning === 'function') {
+      return Boolean(await options.measureAsideRunning());
+    }
+    if (await pgrepExists(['-x', 'Aside Daemon'])) return true;
+    return pgrepExists(['-f', 'Aside Daemon']);
+  }
+
+  async function measureOffline() {
+    if (typeof options.measureOffline === 'function') return Boolean(await options.measureOffline());
+    if (typeof options.offline === 'boolean') return options.offline;
+    if (process.platform !== 'darwin') return false;
+    const nowMs = now().getTime();
+    if (offlineCache && nowMs - offlineCache.at < externalCacheTtlMs) return offlineCache.value;
+    const res = await runCmd('/usr/sbin/scutil', ['-r', '1.1.1.1'], 800);
+    const value = !(res.ok && /\bReachable\b/.test(res.stdout));
+    offlineCache = { at: nowMs, value };
+    return value;
+  }
+
+  function helperExists() {
+    try {
+      return Boolean(helperPath) && fs.statSync(helperPath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function refreshHotspotBackground() {
+    if (hotspotRefresh || !helperExists()) return;
+    hotspotRefresh = runCmd(helperPath, ['hotspot-status'], 4000)
+      .then((res) => {
+        if (!res.ok) return;
+        const parsed = normalizeHotspot(JSON.parse(res.stdout));
+        hotspotCache = { at: now().getTime(), value: parsed };
+      })
+      .catch(() => {})
+      .finally(() => {
+        hotspotRefresh = null;
+      });
+  }
+
+  async function measureHotspot(showHotspot = true) {
+    try {
+      if (typeof options.measureHotspot === 'function') return normalizeHotspot(await options.measureHotspot());
+      if (options.hotspot && typeof options.hotspot === 'object') return normalizeHotspot(options.hotspot);
+      if (!showHotspot || !helperExists()) return { state: 'none', name: null };
+      const nowMs = now().getTime();
+      if (hotspotCache && nowMs - hotspotCache.at < hotspotCacheTtlMs) return hotspotCache.value;
+      refreshHotspotBackground();
+      return hotspotCache ? hotspotCache.value : { state: 'none', name: null };
+    } catch {
+      return { state: 'none', name: null };
+    }
+  }
+
+  async function runHotspotAction(action) {
+    if (typeof options.hotspotAction === 'function') {
+      const result = await options.hotspotAction(action);
+      return result && typeof result === 'object' ? result : { ok: true };
+    }
+    if (!helperExists()) throw invalidError('hotspot helper unavailable', 501);
+    const res = await runCmd(helperPath, [`hotspot-${action}`], action === 'join' ? 25_000 : 10_000);
+    if (!res.ok) throw invalidError(res.stderr.trim() || res.error || `hotspot ${action} failed`, 500);
+    let seeded = false;
+    try {
+      const raw = JSON.parse(res.stdout);
+      if (['connected', 'ready', 'none'].includes(raw?.state)) {
+        hotspotCache = { at: now().getTime(), value: normalizeHotspot(raw) };
+        seeded = true;
+      }
+    } catch {
+    }
+    if (!seeded) {
+      hotspotCache = null;
+      const status = await runCmd(helperPath, ['hotspot-status'], 4000);
+      if (status.ok) {
+        try {
+          hotspotCache = { at: now().getTime(), value: normalizeHotspot(JSON.parse(status.stdout)) };
+        } catch {
+        }
+      }
+    }
+    offlineCache = null;
+    invalidateCache();
+    return { ok: true, action, hotspot: hotspotCache?.value ?? null };
+  }
+
+  async function measurePowerInfo() {
+    if (typeof options.measurePowerInfo === 'function') {
+      const value = await options.measurePowerInfo();
+      return {
+        lidClosed: value?.lidClosed === true,
+        externalDisplay: value?.externalDisplay === true,
+        idleSeconds: Number.isFinite(value?.idleSeconds) ? value.idleSeconds : 0
+      };
+    }
+    if (options.powerInfo && typeof options.powerInfo === 'object') {
+      return {
+        lidClosed: options.powerInfo.lidClosed === true,
+        externalDisplay: options.powerInfo.externalDisplay === true,
+        idleSeconds: Number.isFinite(options.powerInfo.idleSeconds) ? options.powerInfo.idleSeconds : 0
+      };
+    }
+    if (!helperExists()) return null;
+    const res = await runCmd(helperPath, ['power-info'], 1500);
+    if (!res.ok) return null;
+    try {
+      const value = JSON.parse(res.stdout);
+      return {
+        lidClosed: value?.lidClosed === true,
+        externalDisplay: value?.externalDisplay === true,
+        idleSeconds: Number.isFinite(value?.idleSeconds) ? value.idleSeconds : 0
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function measureDisplaySleepMinutes(powerSource) {
+    if (typeof options.measureDisplaySleepMinutes === 'function') {
+      const value = Number(await options.measureDisplaySleepMinutes(powerSource));
+      return Number.isFinite(value) && value >= 0 ? value : 0;
+    }
+    if (Number.isFinite(options.displaySleepMinutes)) return Math.max(0, options.displaySleepMinutes);
+    const res = await runCmd('/usr/bin/pmset', ['-g', 'custom'], 1500);
+    if (!res.ok) return 0;
+    const sectioned = powerSource === 'battery' ? /Battery Power:[\s\S]*?(?:AC Power:|$)/.exec(res.stdout)?.[0] : /AC Power:[\s\S]*?(?:Battery Power:|$)/.exec(res.stdout)?.[0];
+    const text = sectioned || res.stdout;
+    const match = /^\s*displaysleep\s+(\d+)/m.exec(text) || /^\s*displaysleep\s+(\d+)/m.exec(res.stdout);
+    return match ? Number(match[1]) : 0;
+  }
+
+  function writeDisplayDimmed(dimmed) {
+    ensureStateDir(stateDir);
+    if (dimmed) {
+      atomicWriteFileSync(dimmedPath, `${JSON.stringify({ dimmed: true, updatedAt: now().toISOString() }, null, 2)}\n`, 0o600);
+    } else {
+      try {
+        fs.rmSync(dimmedPath, { force: true });
+      } catch {
+      }
+    }
+  }
+
+  async function dimDisplay() {
+    if (typeof options.dimDisplay === 'function') {
+      const result = await options.dimDisplay();
+      if (result !== false) writeDisplayDimmed(true);
+      return result !== false;
+    }
+    if (!helperExists()) return false;
+    const res = await runCmd(helperPath, ['dim'], 2000);
+    if (!res.ok) return false;
+    writeDisplayDimmed(true);
+    return true;
+  }
+
+  async function undimDisplay() {
+    if (typeof options.undimDisplay === 'function') {
+      await options.undimDisplay();
+      writeDisplayDimmed(false);
+      return true;
+    }
+    if (helperExists()) await runCmd(helperPath, ['undim'], 2000);
+    writeDisplayDimmed(false);
+    return true;
+  }
+
+  function isBrightnessSupervised() {
+    if (typeof options.isBrightnessSupervised === 'function') {
+      return Boolean(options.isBrightnessSupervised());
+    }
+    return false;
+  }
+
+  async function maybeDimDisplay(awake, powerSource) {
+    if (!awake) return false;
+    if (isBrightnessSupervised()) return measureDisplayDimmed();
+    const [info, minutes] = await Promise.all([
+      measurePowerInfo(),
+      measureDisplaySleepMinutes(powerSource)
+    ]);
+    if (!info) return measureDisplayDimmed();
+    if (info.lidClosed && info.externalDisplay) {
+      if (measureDisplayDimmed()) writeDisplayDimmed(false);
+      return false;
+    }
+    if (info.lidClosed && !info.externalDisplay) {
+      await dimDisplay();
+      return measureDisplayDimmed();
+    }
+    if (minutes <= 0) {
+      if (measureDisplayDimmed()) await undimDisplay();
+      return false;
+    }
+    if (info.idleSeconds >= minutes * 60) {
+      await dimDisplay();
+    } else if (measureDisplayDimmed()) {
+      await undimDisplay();
+    }
+    return measureDisplayDimmed();
   }
 
   async function measureDefaults() {
@@ -340,7 +583,7 @@ export function createMeasurer(options = {}) {
     };
   }
 
-  function composeParts({ facts, headline, lit, mode, workmode, external }) {
+  function composeParts({ facts, headline, lit, mode, awake, external }) {
     const catalog = Array.isArray(partsContract?.parts) ? partsContract.parts : [];
     return catalog.map((part) => {
       if (part.id === 'aside-pulse') {
@@ -355,10 +598,10 @@ export function createMeasurer(options = {}) {
       if (part.id === 'awake') {
         return {
           ...part,
-          status: workmode.sleepDisabled ? 'running' : 'idle',
-          detail: workmode.mode === 'awake' ? 'Mac is kept awake' : 'Normal sleep is enabled',
-          mode: workmode.mode,
-          sleepDisabled: workmode.sleepDisabled
+          status: awake.sleepDisabled ? 'running' : 'idle',
+          detail: awake.mode === 'awake' ? 'Mac is kept awake' : 'Normal sleep is enabled',
+          mode: awake.mode,
+          sleepDisabled: awake.sleepDisabled
         };
       }
       const ext = external[part.id];
@@ -377,14 +620,14 @@ export function createMeasurer(options = {}) {
     });
   }
 
-  async function startCaffeinate() {
+  async function startCaffeinate(args = ['-di']) {
     if (await measureCaffeinateRunning()) {
-      return { alreadyRunning: true };
+      return { alreadyRunning: true, args };
     }
     ensureStateDir(stateDir);
     let child;
     try {
-      child = spawnFn('/usr/bin/caffeinate', ['-di'], {
+      child = spawnFn('/usr/bin/caffeinate', args, {
         detached: true,
         stdio: 'ignore'
       });
@@ -397,10 +640,9 @@ export function createMeasurer(options = {}) {
     try {
       child.unref?.();
     } catch {
-      // ignore
     }
     atomicWriteFileSync(caffeinatePidPath, `${child.pid}\n`, 0o600);
-    return { alreadyRunning: false, pid: child.pid };
+    return { alreadyRunning: false, pid: child.pid, args };
   }
 
   async function stopCaffeinate() {
@@ -416,46 +658,69 @@ export function createMeasurer(options = {}) {
           killProcess(pid, 'SIGTERM');
         }
       } catch {
-        // A stale or foreign pid must not make sleep mode unavailable.
       }
     }
     try {
       fs.rmSync(caffeinatePidPath, { force: true });
     } catch {
-      // ignore
     }
     return { stopped: true, pid };
   }
 
-  async function setWorkmode(mode) {
-    if (!VALID_WORKMODES.includes(mode)) {
-      throw invalidError(`invalid workmode: ${mode}`, 400);
+  async function runSudoPmsetDisable(value) {
+    return runCmd('/usr/bin/sudo', ['-n', '/usr/bin/pmset', '-a', 'disablesleep', String(value)], 2000);
+  }
+
+  async function applyAwakeDriver() {
+    const pmset = await runSudoPmsetDisable(1);
+    const args = pmset.ok ? ['-d'] : ['-di'];
+    const caffeinate = await startCaffeinate(args);
+    return {
+      driver: pmset.ok ? 'pmset+caffeinate' : 'caffeinate',
+      pmset: pmset.ok,
+      caffeinateArgs: args,
+      ...caffeinate
+    };
+  }
+
+  async function applySleepDriver() {
+    const pmset = await runSudoPmsetDisable(0);
+    const caffeinate = await stopCaffeinate();
+    if (!isBrightnessSupervised()) await undimDisplay();
+    return {
+      driver: 'power',
+      pmset: pmset.ok,
+      ...caffeinate
+    };
+  }
+
+  async function setAwake(mode) {
+    if (!VALID_AWAKE_MODES.includes(mode)) {
+      throw invalidError(`invalid awake mode: ${mode}`, 400);
     }
     try {
       let result;
-      if (workmodeCommand) {
-        const res = await execFileAsync(workmodeCommand, [mode], {
+      if (awakeCommand) {
+        const res = await execFileAsync(awakeCommand, [mode], {
           timeout: 5000,
           maxBuffer: 256 * 1024
         });
-        writeRequestedWorkmode(mode);
         result = {
           driver: 'custom',
           stdout: String(res.stdout ?? '').trim(),
           stderr: String(res.stderr ?? '').trim()
         };
       } else {
-        result = mode === 'awake' ? await startCaffeinate() : await stopCaffeinate();
-        result = { driver: 'caffeinate', ...result };
-        writeRequestedWorkmode(mode);
+        result = mode === 'awake' ? await applyAwakeDriver() : await applySleepDriver();
       }
+      writeRequestedAwake(mode);
       invalidateCache();
       return { ok: true, ...result };
     } catch (err) {
       if (err?.statusCode) throw err;
       const stderr = String(err?.stderr ?? '').trim();
       const stdout = String(err?.stdout ?? '').trim();
-      const detail = stderr || stdout || err?.message || 'workmode command failed';
+      const detail = stderr || stdout || err?.message || 'awake command failed';
       const wrapped = new Error(detail);
       wrapped.statusCode = 500;
       wrapped.stdout = stdout;
@@ -466,36 +731,68 @@ export function createMeasurer(options = {}) {
 
   function invalidateCache() {
     defaultsCache = null;
+    offlineCache = null;
   }
 
   async function getSnapshot(snapshotOptions = {}) {
     const st = loadModeState();
+    const prefs = loadPrefs();
     const slackConnected = measureSlackConnected();
     const agentActiveCount = measureAgents();
 
     const [
-      pmsetSleepDisabled,
-      caffeinateRunning,
+      initialPmsetSleepDisabled,
+      initialCaffeinateRunning,
       asideRunning,
       defaults,
-      power
+      power,
+      offline,
+      hotspot
     ] = await Promise.all([
       measurePmsetSleepDisabled(),
       measureCaffeinateRunning(),
       measureAsideRunning(),
       measureDefaults(),
-      measurePower()
+      measurePower(),
+      measureOffline(),
+      measureHotspot(prefs.showHotspot)
     ]);
 
-    const requestedMode = workmodeCommand ? readRequestedWorkmode() : null;
+    const requestedMode = awakeCommand ? readRequestedAwake() : null;
     const delegatedAwake = requestedMode === 'awake';
-    const sleepDisabled = Boolean(pmsetSleepDisabled || caffeinateRunning || delegatedAwake);
+    let pmsetSleepDisabled = initialPmsetSleepDisabled;
+    let caffeinateRunning = initialCaffeinateRunning;
+    let sleepDisabled = Boolean(pmsetSleepDisabled || caffeinateRunning || delegatedAwake);
+    let autoSlept = false;
+    const beforeAutoSleep = evaluateBatteryAutoSleep({
+      awake: sleepDisabled,
+      powerSource: power.source,
+      batteryPct: power.percent,
+      lowBattery: prefs.lowBattery
+    });
+    if (beforeAutoSleep.autoSleep) {
+      try {
+        await setAwake('sleep');
+        autoSlept = true;
+        pmsetSleepDisabled = false;
+        caffeinateRunning = false;
+        sleepDisabled = false;
+      } catch {
+      }
+    }
+    const batteryState = evaluateBatteryAutoSleep({
+      awake: sleepDisabled,
+      powerSource: power.source,
+      batteryPct: power.percent,
+      lowBattery: prefs.lowBattery
+    });
+    const lowBatteryWarning = batteryState.lowBatteryWarning;
     const awakeScope = pmsetSleepDisabled
       ? 'on_close'
       : sleepDisabled
         ? 'while_open'
         : 'sleep';
-    const displayDimmed = sleepDisabled && measureDisplayDimmed();
+    const displayDimmed = sleepDisabled && await maybeDimDisplay(sleepDisabled, power.source);
 
     const external = await measureExternal({ asideRunning, slackConnected });
 
@@ -559,6 +856,11 @@ export function createMeasurer(options = {}) {
       power,
       asideRunning,
       slackConnected,
+      offline,
+      lowBatteryWarning,
+      autoSlept,
+      hotspot,
+      theme: defaults.theme,
       agentActiveCount,
       agentLabel: agentLit ? `working ${agentActiveCount}` : 'idle',
       daemonRunning: snapshotOptions.daemonRunning !== false
@@ -579,13 +881,13 @@ export function createMeasurer(options = {}) {
       }
     ];
 
-    const workmode = {
+    const awake = {
       mode: sleepDisabled ? 'awake' : 'sleep',
       awakeScope,
       sleepDisabled,
       pmsetSleepDisabled,
       caffeinateRunning,
-      customCommand: Boolean(workmodeCommand),
+      customCommand: Boolean(awakeCommand),
       canControl: true
     };
 
@@ -600,7 +902,7 @@ export function createMeasurer(options = {}) {
       headline,
       lit,
       mode: st.mode,
-      workmode,
+      awake,
       external
     });
 
@@ -616,9 +918,10 @@ export function createMeasurer(options = {}) {
       measuredAtMs: now().getTime(),
       theme: defaults.theme,
       facts,
+      prefs,
       options: optionsList,
       identity,
-      workmode,
+      awake,
       external,
       parts
     };
@@ -631,7 +934,11 @@ export function createMeasurer(options = {}) {
     caffeinatePidPath,
     loadModeState,
     writeModeState,
-    setWorkmode,
+    loadPrefs,
+    writePrefs,
+    setAwake,
+    hotspotJoin: () => runHotspotAction('join'),
+    hotspotDisconnect: () => runHotspotAction('disconnect'),
     invalidateCache,
     getSnapshot,
     measureCaffeinateRunning

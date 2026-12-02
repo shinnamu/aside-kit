@@ -1,10 +1,9 @@
 .env
 .env.*
 !.env.example
-assets/icons/aside.svg
+panel/slack/apps/aside.svg
 pulse/com.asidepulse.daemon.plist
 *.log
 .DS_Store
 node_modules/
-__pycache__/
-*.pyc
+.scratch/

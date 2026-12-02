@@ -80,7 +80,6 @@ export function createDarwinNotifyWatcher(keys, onNotify, options = {}) {
           child.stdout?.removeAllListeners();
           child.kill('SIGTERM');
         } catch {
-          // ignore
         }
       }
       children.clear();

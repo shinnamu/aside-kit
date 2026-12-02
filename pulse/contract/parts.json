@@ -1,0 +1,40 @@
+{
+  "version": "1b",
+  "parts": [
+    {
+      "id": "aside-pulse",
+      "name": "Aside Pulse",
+      "kind": "control",
+      "surface": "1-bit",
+      "description": "Shows the local Aside Pulse state in the browser toolbar and exposes the local control API.",
+      "commands": [
+        "GET /v1/snapshot",
+        "GET /v1/prefs",
+        "POST /v1/prefs",
+        "POST /v1/awake",
+        "POST /v1/hotspot/join",
+        "POST /v1/hotspot/disconnect"
+      ]
+    },
+    {
+      "id": "awake",
+      "name": "Awake",
+      "kind": "control",
+      "surface": "dedicated",
+      "description": "Keeps the Mac awake through the pmset plus caffeinate power driver, or delegates to a user-provided awake command.",
+      "commands": [
+        "POST /v1/awake"
+      ]
+    },
+    {
+      "id": "aside",
+      "name": "Aside",
+      "kind": "observe",
+      "surface": "slot",
+      "description": "Observes whether the standalone Aside Daemon process is running and whether remote-control state is present.",
+      "commands": [
+        "aside"
+      ]
+    }
+  ]
+}
