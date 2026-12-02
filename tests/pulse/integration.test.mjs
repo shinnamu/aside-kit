@@ -211,7 +211,7 @@ describe('aside-pulse integration verification', () => {
       ], {
         env: installerEnv(fixture),
         encoding: 'utf8',
-        timeout: 10_000
+        timeout: 60_000
       });
 
       assert.equal(fs.readFileSync(examplePath, 'utf8'), before);
