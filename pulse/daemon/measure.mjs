@@ -122,7 +122,8 @@ export function createMeasurer(options = {}) {
     options.caffeinateProcessMatches ??
     (async (pid) => {
       const res = await runCmd('/bin/ps', ['-p', String(pid), '-o', 'args='], 1000);
-      return res.ok && res.stdout.includes('caffeinate') && /(?:^|\s)-[a-z]*d[a-z]*(?:\s|$)/.test(res.stdout);
+      if (!res.ok) return null;
+      return res.stdout.includes('caffeinate') && /(?:^|\s)-[a-z]*d[a-z]*(?:\s|$)/.test(res.stdout);
     });
   const now = options.now ?? (() => new Date());
   const sessionsReader = options.sessionsReader ?? createSessions({
@@ -130,7 +131,9 @@ export function createMeasurer(options = {}) {
     now: () => now().getTime()
   });
   const externalCacheTtlMs = options.externalCacheTtlMs ?? 5000;
-  const hotspotCacheTtlMs = options.hotspotCacheTtlMs ?? 15_000;
+  const hotspotCacheTtlMs = options.hotspotCacheTtlMs ?? 30_000;
+  const hasCustomExec = typeof options.execFileAsync === 'function';
+  const hasCustomCaffeinateMatcher = typeof options.caffeinateProcessMatches === 'function';
 
   const modePath = path.join(stateDir, 'mode.json');
   const caffeinatePidPath = path.join(stateDir, 'caffeinate.pid');
@@ -146,6 +149,10 @@ export function createMeasurer(options = {}) {
   let offlineCache = null;
   let hotspotCache = null;
   let hotspotRefresh = null;
+  let caffeinateVerifyCache = null;
+  let ownedCaffeinatePid = null;
+  let asidePidCache = null;
+  let awakeQueue = Promise.resolve();
 
   async function runCmd(bin, args, timeout = 1500) {
     try {
@@ -165,9 +172,13 @@ export function createMeasurer(options = {}) {
     }
   }
 
-  async function pgrepExists(args) {
+  async function pgrepFirstPid(args) {
     const res = await runCmd('/usr/bin/pgrep', ['-a', ...args], 1500);
-    return res.ok && res.stdout.trim().length > 0;
+    if (!res.ok) return null;
+    const trimmed = res.stdout.trim();
+    if (!trimmed) return null;
+    const match = /^(\d+)\b/.exec(trimmed);
+    return match ? Number(match[1]) : 1;
   }
 
   function loadModeState() {
@@ -328,31 +339,76 @@ export function createMeasurer(options = {}) {
     try {
       pid = Number(fs.readFileSync(caffeinatePidPath, 'utf8').trim());
     } catch {
+      caffeinateVerifyCache = null;
       return false;
     }
-    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (!Number.isInteger(pid) || pid <= 0) {
+      caffeinateVerifyCache = null;
+      return false;
+    }
     let alive = false;
     try {
       alive = await pidAlive(pid);
     } catch {
       alive = false;
     }
-    const matches = alive ? await caffeinateProcessMatches(pid) : false;
-    if (!alive || !matches) {
+    if (!alive) {
+      caffeinateVerifyCache = null;
+      if (ownedCaffeinatePid === pid) ownedCaffeinatePid = null;
       try {
         fs.rmSync(caffeinatePidPath, { force: true });
       } catch {
       }
+      return false;
     }
-    return alive && matches;
+    const nowMs = now().getTime();
+    if (
+      !hasCustomCaffeinateMatcher &&
+      caffeinateVerifyCache &&
+      caffeinateVerifyCache.pid === pid &&
+      nowMs - caffeinateVerifyCache.at < 30_000
+    ) {
+      return true;
+    }
+    const matches = await caffeinateProcessMatches(pid);
+    if (matches === null) {
+      return true;
+    }
+    if (!matches) {
+      caffeinateVerifyCache = null;
+      try {
+        fs.rmSync(caffeinatePidPath, { force: true });
+      } catch {
+      }
+      return false;
+    }
+    caffeinateVerifyCache = { pid, at: nowMs };
+    return true;
   }
 
   async function measureAsideRunning() {
     if (typeof options.measureAsideRunning === 'function') {
       return Boolean(await options.measureAsideRunning());
     }
-    if (await pgrepExists(['-x', 'Aside Daemon'])) return true;
-    return pgrepExists(['-f', 'Aside Daemon']);
+    if (!hasCustomExec && Number.isInteger(asidePidCache) && asidePidCache > 1) {
+      try {
+        if (await pidAlive(asidePidCache)) return true;
+      } catch {
+      }
+      asidePidCache = null;
+    }
+    const exactPid = await pgrepFirstPid(['-x', 'Aside Daemon']);
+    if (exactPid !== null) {
+      asidePidCache = exactPid > 1 ? exactPid : null;
+      return true;
+    }
+    const fallbackPid = await pgrepFirstPid(['-f', 'Aside Daemon']);
+    if (fallbackPid !== null) {
+      asidePidCache = fallbackPid > 1 ? fallbackPid : null;
+      return true;
+    }
+    asidePidCache = null;
+    return false;
   }
 
   async function measureOffline() {
@@ -389,14 +445,14 @@ export function createMeasurer(options = {}) {
       });
   }
 
-  async function measureHotspot(showHotspot = true) {
+  async function measureHotspot(showHotspot = true, { allowRefresh = true } = {}) {
     try {
       if (typeof options.measureHotspot === 'function') return normalizeHotspot(await options.measureHotspot());
       if (options.hotspot && typeof options.hotspot === 'object') return normalizeHotspot(options.hotspot);
       if (!showHotspot || !helperExists()) return { state: 'none', name: null };
       const nowMs = now().getTime();
       if (hotspotCache && nowMs - hotspotCache.at < hotspotCacheTtlMs) return hotspotCache.value;
-      refreshHotspotBackground();
+      if (allowRefresh) refreshHotspotBackground();
       return hotspotCache ? hotspotCache.value : { state: 'none', name: null };
     } catch {
       return { state: 'none', name: null };
@@ -409,11 +465,15 @@ export function createMeasurer(options = {}) {
       return result && typeof result === 'object' ? result : { ok: true };
     }
     if (!helperExists()) throw invalidError('hotspot helper unavailable', 501);
-    const res = await runCmd(helperPath, [`hotspot-${action}`], action === 'join' ? 25_000 : 10_000);
+    const res = await runCmd(helperPath, [`hotspot-${action}`], 25_000);
     if (!res.ok) throw invalidError(res.stderr.trim() || res.error || `hotspot ${action} failed`, 500);
     let seeded = false;
+    let restoredNetwork = null;
     try {
       const raw = JSON.parse(res.stdout);
+      if (typeof raw?.restoredNetwork === 'string' && raw.restoredNetwork.length > 0) {
+        restoredNetwork = raw.restoredNetwork;
+      }
       if (['connected', 'ready', 'none'].includes(raw?.state)) {
         hotspotCache = { at: now().getTime(), value: normalizeHotspot(raw) };
         seeded = true;
@@ -432,7 +492,9 @@ export function createMeasurer(options = {}) {
     }
     offlineCache = null;
     invalidateCache();
-    return { ok: true, action, hotspot: hotspotCache?.value ?? null };
+    const out = { ok: true, action, hotspot: hotspotCache?.value ?? null };
+    if (restoredNetwork) out.restoredNetwork = restoredNetwork;
+    return out;
   }
 
   async function measurePowerInfo() {
@@ -642,29 +704,40 @@ export function createMeasurer(options = {}) {
     } catch {
     }
     atomicWriteFileSync(caffeinatePidPath, `${child.pid}\n`, 0o600);
+    ownedCaffeinatePid = child.pid;
+    caffeinateVerifyCache = { pid: child.pid, at: now().getTime() };
     return { alreadyRunning: false, pid: child.pid, args };
   }
 
   async function stopCaffeinate() {
-    let pid = NaN;
+    const pids = new Set();
+    let filePid = NaN;
     try {
-      pid = Number(fs.readFileSync(caffeinatePidPath, 'utf8').trim());
+      filePid = Number(fs.readFileSync(caffeinatePidPath, 'utf8').trim());
     } catch {
+    }
+    if (Number.isInteger(filePid) && filePid > 0) pids.add(filePid);
+    if (Number.isInteger(ownedCaffeinatePid) && ownedCaffeinatePid > 0) pids.add(ownedCaffeinatePid);
+    if (pids.size === 0) {
+      caffeinateVerifyCache = null;
       return { stopped: false, reason: 'not-running' };
     }
-    if (Number.isInteger(pid) && pid > 0) {
+    for (const pid of pids) {
       try {
-        if ((await pidAlive(pid)) && (await caffeinateProcessMatches(pid))) {
-          killProcess(pid, 'SIGTERM');
+        if (await pidAlive(pid)) {
+          const matches = await caffeinateProcessMatches(pid);
+          if (matches !== false) killProcess(pid, 'SIGTERM');
         }
       } catch {
       }
     }
+    ownedCaffeinatePid = null;
+    caffeinateVerifyCache = null;
     try {
       fs.rmSync(caffeinatePidPath, { force: true });
     } catch {
     }
-    return { stopped: true, pid };
+    return { stopped: true, pid: Number.isInteger(filePid) && filePid > 0 ? filePid : [...pids][0] };
   }
 
   async function runSudoPmsetDisable(value) {
@@ -694,7 +767,7 @@ export function createMeasurer(options = {}) {
     };
   }
 
-  async function setAwake(mode) {
+  async function applySetAwake(mode) {
     if (!VALID_AWAKE_MODES.includes(mode)) {
       throw invalidError(`invalid awake mode: ${mode}`, 400);
     }
@@ -729,9 +802,17 @@ export function createMeasurer(options = {}) {
     }
   }
 
+  function setAwake(mode) {
+    const run = awakeQueue.then(() => applySetAwake(mode));
+    awakeQueue = run.catch(() => {});
+    return run;
+  }
+
   function invalidateCache() {
     defaultsCache = null;
     offlineCache = null;
+    caffeinateVerifyCache = null;
+    asidePidCache = null;
   }
 
   async function getSnapshot(snapshotOptions = {}) {
@@ -739,6 +820,7 @@ export function createMeasurer(options = {}) {
     const prefs = loadPrefs();
     const slackConnected = measureSlackConnected();
     const agentActiveCount = measureAgents();
+    const allowHotspotRefresh = snapshotOptions.includeHotspotRefresh !== false;
 
     const [
       initialPmsetSleepDisabled,
@@ -755,7 +837,7 @@ export function createMeasurer(options = {}) {
       measureDefaults(),
       measurePower(),
       measureOffline(),
-      measureHotspot(prefs.showHotspot)
+      measureHotspot(prefs.showHotspot, { allowRefresh: allowHotspotRefresh })
     ]);
 
     const requestedMode = awakeCommand ? readRequestedAwake() : null;

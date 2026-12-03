@@ -174,6 +174,7 @@ func mediaAssertionActive() -> Bool {
             let process = (item["Process Name"] as? String ?? "").lowercased()
             if process == "caffeinate" || name == "caffeinate command-line tool" { continue }
             if process == "workmode" || name == "workmode awake" { continue }
+            if process == "aside" && (name == "capturing" || name == "screen capture") { continue }
             return true
         }
     }
@@ -202,7 +203,23 @@ func runToolStdout(_ path: String, _ args: [String]) -> String? {
     return String(data: data, encoding: .utf8)
 }
 
+func readDisplaySleepMinutesFromPlist(isBattery: Bool) -> Int? {
+    let url = URL(fileURLWithPath: "/Library/Preferences/com.apple.PowerManagement.plist")
+    guard let data = try? Data(contentsOf: url),
+          let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+          let dict = raw as? [String: Any] else { return nil }
+    let key = isBattery ? "Battery Power" : "AC Power"
+    if let section = dict[key] as? [String: Any],
+       let val = section["Display Sleep Timer"] as? NSNumber {
+        return max(0, val.intValue)
+    }
+    return nil
+}
+
 func readPmsetDisplaySleepMinutes(isBattery: Bool) -> Int {
+    if let plistMinutes = readDisplaySleepMinutesFromPlist(isBattery: isBattery) {
+        return plistMinutes
+    }
     guard let out = runToolStdout("/usr/bin/pmset", ["-g", "custom"]) else { return 0 }
     let targetHeader = isBattery ? "Battery Power:" : "AC Power:"
     var inSection = false
@@ -284,7 +301,7 @@ final class BrightnessSupervisor {
     var fastMode = false
 
     var tickTimer: Timer?
-    var parentTimer: Timer?
+    var parentSource: DispatchSourceProcess?
     var lidPort: IONotificationPortRef?
     var lidNotifier: io_object_t = 0
     var lidRoot: io_service_t = 0
@@ -338,14 +355,29 @@ final class BrightnessSupervisor {
         }
     }
 
-    func scheduleTick(fast: Bool) {
-        if tickTimer != nil && fastMode == fast { return }
+    func updateActivityAssertion(active: Bool) {
+        if active {
+            if activityToken == nil {
+                activityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep],
+                    reason: "Aside Pulse brightness monitor"
+                )
+            }
+        } else if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
+    }
+
+    func scheduleNext(after interval: TimeInterval, tolerance: TimeInterval) {
         tickTimer?.invalidate()
-        fastMode = fast
-        let interval: TimeInterval = fast ? 0.05 : 1.0
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let clamped = max(0.05, interval)
+        fastMode = clamped < 1.0
+        let timer = Timer(timeInterval: clamped, repeats: false) { [weak self] _ in
+            self?.tickTimer = nil
             self?.evaluate(forcePolicyRefresh: false)
         }
+        timer.tolerance = max(0.0, tolerance)
         RunLoop.main.add(timer, forMode: .common)
         tickTimer = timer
     }
@@ -362,10 +394,6 @@ final class BrightnessSupervisor {
         restoreInitialMode()
         lastClosed = lidClosed()
         awakeSince = Date()
-        activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep],
-            reason: "Aside Pulse brightness monitor"
-        )
 
         let box = Unmanaged.passRetained(self)
         selfBox = box
@@ -419,14 +447,13 @@ final class BrightnessSupervisor {
         intSource = intr
 
         if parentPid > 1 {
-            let pTimer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                if kill(self.parentPid, 0) != 0 {
-                    self.shutdownAndExit()
-                }
+            let pSrc = DispatchSource.makeProcessSource(identifier: parentPid, eventMask: .exit, queue: .main)
+            pSrc.setEventHandler { [weak self] in self?.shutdownAndExit() }
+            pSrc.resume()
+            parentSource = pSrc
+            if kill(parentPid, 0) != 0 {
+                shutdownAndExit()
             }
-            RunLoop.main.add(pTimer, forMode: .common)
-            parentTimer = pTimer
         }
 
         evaluate(forcePolicyRefresh: true)
@@ -472,7 +499,7 @@ final class BrightnessSupervisor {
             cachedBattery = isBatteryPowerSource()
             lastPolicyPollAt = now
         }
-        if forcePolicyRefresh || prevBattery != cachedBattery || now.timeIntervalSince(lastDisplaySleepRefresh) >= 10.0 {
+        if forcePolicyRefresh || prevBattery != cachedBattery || now.timeIntervalSince(lastDisplaySleepRefresh) >= 60.0 {
             cachedDisplaySleepMin = readPmsetDisplaySleepMinutes(isBattery: cachedBattery)
             lastDisplaySleepRefresh = now
         }
@@ -488,7 +515,12 @@ final class BrightnessSupervisor {
         if !cachedAwake {
             if !closed && (mode != .none || dimmedFileExists() || readSavedBrightness(at: brightnessUrl) != nil) {
                 let needsRetry = handlePendingRestore(now: now, smooth: true)
-                scheduleTick(fast: needsRetry)
+                updateActivityAssertion(active: needsRetry)
+                if needsRetry {
+                    scheduleNext(after: 0.1, tolerance: 0.02)
+                } else {
+                    scheduleNext(after: 30.0, tolerance: 5.0)
+                }
             } else {
                 restoreDeadline = nil
                 if closed && (mode != .none || dimmedFileExists()) {
@@ -496,7 +528,8 @@ final class BrightnessSupervisor {
                     mode = .none
                     notifyChanged()
                 }
-                scheduleTick(fast: false)
+                updateActivityAssertion(active: false)
+                scheduleNext(after: 30.0, tolerance: 5.0)
             }
             lastIdleSeconds = idle
             lastClosed = closed
@@ -510,7 +543,8 @@ final class BrightnessSupervisor {
                 mode = .none
                 notifyChanged()
             }
-            scheduleTick(fast: false)
+            updateActivityAssertion(active: false)
+            scheduleNext(after: 30.0, tolerance: 5.0)
             lastIdleSeconds = idle
             lastClosed = closed
             return
@@ -535,7 +569,8 @@ final class BrightnessSupervisor {
                     writeDimmedFile(reason: "lid")
                 }
             }
-            scheduleTick(fast: false)
+            updateActivityAssertion(active: false)
+            scheduleNext(after: 10.0, tolerance: 2.0)
             lastIdleSeconds = idle
             lastClosed = closed
             return
@@ -546,7 +581,12 @@ final class BrightnessSupervisor {
                 awakeSince = now
             }
             let needsRetry = handlePendingRestore(now: now, smooth: true)
-            scheduleTick(fast: needsRetry)
+            updateActivityAssertion(active: needsRetry)
+            if needsRetry {
+                scheduleNext(after: 0.1, tolerance: 0.02)
+            } else {
+                scheduleNext(after: 15.0, tolerance: 2.0)
+            }
             lastIdleSeconds = idle
             lastClosed = closed
             return
@@ -558,15 +598,22 @@ final class BrightnessSupervisor {
             let inputArrived = idle < 1.5 || idle < lastIdleSeconds - 0.15
             if cachedDisplaySleepMin <= 0 || inputArrived || effectiveIdle < threshold {
                 enterUndim(smooth: true)
-                scheduleTick(fast: false)
+                updateActivityAssertion(active: false)
+                scheduleNext(after: cachedDisplaySleepMin > 0 ? min(threshold, 30.0) : 30.0, tolerance: 2.0)
             } else {
-                if now.timeIntervalSince(dimEnteredAt) >= 1.5 && now.timeIntervalSince(lastIdleClampAt) >= 1.0 {
+                if now.timeIntervalSince(dimEnteredAt) >= 1.5 && now.timeIntervalSince(lastIdleClampAt) >= 5.0 {
                     lastIdleClampAt = now
                     if let cur = readBrightness(), cur > 0.001 {
                         _ = writeBrightness(0.0, smooth: false)
                     }
                 }
-                scheduleTick(fast: true)
+                updateActivityAssertion(active: true)
+                let dimmedFor = now.timeIntervalSince(dimEnteredAt)
+                if dimmedFor < 30.0 {
+                    scheduleNext(after: 0.25, tolerance: 0.05)
+                } else {
+                    scheduleNext(after: 0.5, tolerance: 0.1)
+                }
             }
             lastIdleSeconds = idle
             lastClosed = closed
@@ -581,7 +628,8 @@ final class BrightnessSupervisor {
                     dimEnteredAt = now
                     lastIdleClampAt = now
                     writeDimmedFile(reason: "idle")
-                    scheduleTick(fast: true)
+                    updateActivityAssertion(active: true)
+                    scheduleNext(after: 0.25, tolerance: 0.05)
                     notifyChanged()
                     lastIdleSeconds = idle
                     lastClosed = closed
@@ -589,7 +637,14 @@ final class BrightnessSupervisor {
                 }
             }
         }
-        scheduleTick(fast: false)
+        updateActivityAssertion(active: false)
+        if cachedDisplaySleepMin > 0 {
+            let remaining = max(1.0, threshold - effectiveIdle)
+            let wait = min(remaining, 30.0)
+            scheduleNext(after: wait, tolerance: min(wait * 0.1, 2.0))
+        } else {
+            scheduleNext(after: 30.0, tolerance: 5.0)
+        }
         lastIdleSeconds = idle
         lastClosed = closed
     }
@@ -598,7 +653,8 @@ final class BrightnessSupervisor {
         if !stopped {
             stopped = true
             tickTimer?.invalidate()
-            parentTimer?.invalidate()
+            parentSource?.cancel()
+            parentSource = nil
             if lidNotifier != 0 { IOObjectRelease(lidNotifier); lidNotifier = 0 }
             if let port = lidPort { IONotificationPortDestroy(port); lidPort = nil }
             if lidRoot != 0 { IOObjectRelease(lidRoot); lidRoot = 0 }
@@ -673,21 +729,101 @@ func hotspotStateFileUrl() -> URL {
     return executable.deletingLastPathComponent().appendingPathComponent("pulse-macos-hotspot.json")
 }
 
-func readSavedHotspotName() -> String? {
+struct SavedHotspotState {
+    let name: String
+    let previousSsid: String?
+}
+
+func readSavedHotspotState() -> SavedHotspotState? {
     guard let data = try? Data(contentsOf: hotspotStateFileUrl()),
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let name = object["name"] as? String, !name.isEmpty else { return nil }
-    return name
+    let previous: String?
+    if let raw = object["previousSsid"] as? String, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        previous = raw
+    } else {
+        previous = nil
+    }
+    return SavedHotspotState(name: name, previousSsid: previous)
 }
 
-func writeSavedHotspotName(_ name: String?) {
+func readSavedHotspotName() -> String? {
+    return readSavedHotspotState()?.name
+}
+
+func writeSavedHotspotState(name: String?, previousSsid: String? = nil) {
     let url = hotspotStateFileUrl()
     guard let name, !name.isEmpty else {
         try? FileManager.default.removeItem(at: url)
         return
     }
-    let text = "{\"name\":\"\(jsonEscape(name))\"}\n"
+    var pairs: [(String, String)] = [("name", "\"\(jsonEscape(name))\"")]
+    if let prev = previousSsid,
+       !prev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       !looksLikeHotspot(prev) {
+        pairs.append(("previousSsid", "\"\(jsonEscape(prev))\""))
+    }
+    let body = pairs.map { "\"\($0.0)\":\($0.1)" }.joined(separator: ",")
+    let text = "{\(body)}\n"
     try? text.write(to: url, atomically: true, encoding: .utf8)
+}
+
+func hasNonHotspotIPv4(_ ifaceName: String) -> Bool {
+    guard let store = SCDynamicStoreCreate(nil, "aside-pulse" as CFString, nil, nil) else { return false }
+    let key = "State:/Network/Interface/\(ifaceName)/IPv4" as CFString
+    guard let dict = SCDynamicStoreCopyValue(store, key) as? [String: Any],
+          let addrs = dict["Addresses"] as? [String] else { return false }
+    return addrs.contains { addr in
+        let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.hasPrefix("172.20.10.") && !trimmed.hasPrefix("169.254.")
+    }
+}
+
+func selectRestoreCandidates(
+    previousSsid: String?,
+    preferredSsids: [String],
+    visibleSsids: Set<String>,
+    excludeHotspotName: String?
+) -> [String] {
+    let excluded = excludeHotspotName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    func isEligible(_ ssid: String) -> Bool {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        if looksLikeHotspot(ssid) { return false }
+        if let excluded, !excluded.isEmpty, ssid.caseInsensitiveCompare(excluded) == .orderedSame {
+            return false
+        }
+        return true
+    }
+
+    var seen = Set<String>()
+    var candidates: [String] = []
+
+    if visibleSsids.isEmpty {
+        if let prev = previousSsid, isEligible(prev), seen.insert(prev).inserted {
+            candidates.append(prev)
+        }
+        var addedPreferred = 0
+        for ssid in preferredSsids {
+            if addedPreferred >= 2 || candidates.count >= 3 { break }
+            if isEligible(ssid), seen.insert(ssid).inserted {
+                candidates.append(ssid)
+                addedPreferred += 1
+            }
+        }
+        return candidates
+    }
+
+    if let prev = previousSsid, isEligible(prev), visibleSsids.contains(prev), seen.insert(prev).inserted {
+        candidates.append(prev)
+    }
+    for ssid in preferredSsids {
+        if candidates.count >= 3 { break }
+        if isEligible(ssid), visibleSsids.contains(ssid), seen.insert(ssid).inserted {
+            candidates.append(ssid)
+        }
+    }
+    return candidates
 }
 
 func isPersonalHotspotGateway(_ ifaceName: String) -> Bool {
@@ -800,7 +936,7 @@ func hotspotStatus() {
         printJson([("state", "\"connected\""), ("name", "\"\(jsonEscape(name))\"")])
         return
     }
-    if let iface, let network = hotspotNetwork(iface), let ssid = network.ssid {
+    if !hasNonHotspotIPv4(ifaceName), let iface, let network = hotspotNetwork(iface), let ssid = network.ssid {
         printJson([("state", "\"ready\""), ("name", "\"\(jsonEscape(ssid))\"")])
         return
     }
@@ -853,6 +989,44 @@ func joinWifiViaNetworksetup(ifaceName: String, ssid: String, password: String?)
     return lastError
 }
 
+func preferredWirelessNetworks(iface: CWInterface, ifaceName: String) -> [String] {
+    if let profiles = iface.configuration()?.networkProfiles.array as? [CWNetworkProfile] {
+        let ssids = profiles.compactMap { $0.ssid }.filter { !$0.isEmpty }
+        if !ssids.isEmpty { return ssids }
+    }
+    let res = runNetworksetup(["-listpreferredwirelessnetworks", ifaceName])
+    guard res.status == 0 else { return [] }
+    var ssids: [String] = []
+    for rawLine in res.output.split(separator: "\n", omittingEmptySubsequences: true) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty { continue }
+        if line.hasPrefix("Preferred networks on ") { continue }
+        if line.hasPrefix("There aren't any ") { continue }
+        ssids.append(line)
+    }
+    return ssids
+}
+
+func visibleWirelessNetworks(iface: CWInterface) -> Set<String> {
+    guard let networks = try? iface.scanForNetworks(withSSID: nil) else { return [] }
+    var ssids = Set<String>()
+    for network in networks {
+        if let ssid = network.ssid, !ssid.isEmpty {
+            ssids.insert(ssid)
+        }
+    }
+    return ssids
+}
+
+func waitForNonHotspotIPv4(_ ifaceName: String, timeout: TimeInterval) -> Bool {
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    while Date() < deadline {
+        if hasNonHotspotIPv4(ifaceName) { return true }
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+    return hasNonHotspotIPv4(ifaceName)
+}
+
 func hotspotJoin() {
     guard let iface = interface() else { fail("wi-fi unavailable") }
     let ifaceName = iface.interfaceName ?? "en0"
@@ -860,6 +1034,12 @@ func hotspotJoin() {
         let name = iface.ssid() ?? readSavedHotspotName() ?? "Personal Hotspot"
         printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(name))\"")])
         return
+    }
+    let previousSsid: String?
+    if let raw = iface.ssid(), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !looksLikeHotspot(raw) {
+        previousSsid = raw
+    } else {
+        previousSsid = nil
     }
     if let found = browseInstantHotspots(timeout: 2.5), let target = found.devices.first {
         defer { stopSharingSession(found.session) }
@@ -889,7 +1069,7 @@ func hotspotJoin() {
                 if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: infoPassword) {
                     fail(joinError)
                 }
-                writeSavedHotspotName(target.name)
+                writeSavedHotspotState(name: target.name, previousSsid: previousSsid)
                 printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(target.name))\"")])
                 return
             }
@@ -900,13 +1080,13 @@ func hotspotJoin() {
         if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: nil) {
             fail(joinError)
         }
-        writeSavedHotspotName(ssid)
+        writeSavedHotspotState(name: ssid, previousSsid: previousSsid)
         printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(ssid))\"")])
         return
     }
     do {
         try iface.associate(to: network, password: nil)
-        writeSavedHotspotName(network.ssid)
+        writeSavedHotspotState(name: network.ssid, previousSsid: previousSsid)
         printJson([("ok", "true"), ("state", "\"connected\"")])
     } catch {
         fail(error.localizedDescription)
@@ -916,21 +1096,66 @@ func hotspotJoin() {
 func hotspotDisconnect() {
     guard let iface = interface() else { fail("wi-fi unavailable") }
     let ifaceName = iface.interfaceName ?? "en0"
+    let savedState = readSavedHotspotState()
+    let excludeHotspotName = savedState?.name ?? (looksLikeHotspot(iface.ssid()) ? iface.ssid() : nil)
     iface.disassociate()
-    writeSavedHotspotName(nil)
+    writeSavedHotspotState(name: nil)
     let deadline = Date(timeIntervalSinceNow: 2.5)
     while Date() < deadline {
         if !isPersonalHotspotGateway(ifaceName) { break }
         Thread.sleep(forTimeInterval: 0.2)
     }
+    var restoredNetwork: String? = nil
+    if !hasNonHotspotIPv4(ifaceName) {
+        let preferredSsids = preferredWirelessNetworks(iface: iface, ifaceName: ifaceName)
+        let visibleSsids = visibleWirelessNetworks(iface: iface)
+        let candidates = selectRestoreCandidates(
+            previousSsid: savedState?.previousSsid,
+            preferredSsids: preferredSsids,
+            visibleSsids: visibleSsids,
+            excludeHotspotName: excludeHotspotName
+        )
+        for ssid in candidates {
+            let result = runNetworksetup(["-setairportnetwork", ifaceName, ssid])
+            let output = result.output
+            let hasErrorText = output.contains("Failed to join") || output.contains("Could not find") || output.contains("Error:")
+            if result.status == 0 && !hasErrorText && waitForNonHotspotIPv4(ifaceName, timeout: 3.5) {
+                restoredNetwork = ssid
+                break
+            }
+        }
+        if restoredNetwork == nil && !hasNonHotspotIPv4(ifaceName) {
+            try? iface.setPower(false)
+            Thread.sleep(forTimeInterval: 0.35)
+            try? iface.setPower(true)
+            if waitForNonHotspotIPv4(ifaceName, timeout: 3.5) {
+                if let current = iface.ssid(), !current.isEmpty, !looksLikeHotspot(current) {
+                    restoredNetwork = current
+                }
+            }
+        }
+    } else if let current = iface.ssid(), !current.isEmpty, !looksLikeHotspot(current) {
+        restoredNetwork = current
+    }
+    let restoredJson = restoredNetwork.map { "\"\(jsonEscape($0))\"" } ?? "null"
     if let found = browseInstantHotspots(timeout: 1.5) {
         defer { stopSharingSession(found.session) }
         if let first = found.devices.first {
-            printJson([("ok", "true"), ("state", "\"ready\""), ("name", "\"\(jsonEscape(first.name))\"")])
+            printJson([
+                ("ok", "true"),
+                ("state", "\"ready\""),
+                ("name", "\"\(jsonEscape(first.name))\""),
+                ("restoredNetwork", restoredJson)
+            ])
             return
         }
     }
-    printJson([("ok", "true"), ("state", "\"none\""), ("name", "null")])
+    printJson([
+        ("ok", "true"),
+        ("state", "\"none\""),
+        ("name", "null"),
+        ("restoredNetwork", restoredJson)
+    ])
 }
 
 final class PulsePanel: NSPanel {
@@ -966,7 +1191,7 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
     var signalSource: DispatchSourceSignal?
     var termSource: DispatchSourceSignal?
     var intSource: DispatchSourceSignal?
-    var parentTimer: Timer?
+    var parentSource: DispatchSourceProcess?
     var globalMonitor: Any?
     var localKeyMonitor: Any?
     var currentTheme = ""
@@ -1050,7 +1275,7 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
 
         self.effectView.material = .hudWindow
         self.effectView.blendingMode = .behindWindow
-        self.effectView.state = .active
+        self.effectView.state = .inactive
         self.effectView.maskImage = Self.makeRoundedMask(radius: 22.4)
         self.effectView.wantsLayer = true
         self.effectView.layer?.cornerRadius = 22.4
@@ -1074,10 +1299,6 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
 
         let initialTheme = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" ? "dark" : "light"
         applyTheme(initialTheme)
-        self.activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Aside Pulse panel responsiveness"
-        )
         writePidFile()
         writePanelState(open: false)
         setupSignals()
@@ -1126,6 +1347,8 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
     }
 
     func cleanupAndExit() {
+        parentSource?.cancel()
+        parentSource = nil
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -1157,11 +1380,12 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
         self.intSource = sigint
 
         if parentPid > 1 {
-            parentTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                if kill(self.parentPid, 0) != 0 {
-                    self.cleanupAndExit()
-                }
+            let pSrc = DispatchSource.makeProcessSource(identifier: parentPid, eventMask: .exit, queue: .main)
+            pSrc.setEventHandler { [weak self] in self?.cleanupAndExit() }
+            pSrc.resume()
+            self.parentSource = pSrc
+            if kill(parentPid, 0) != 0 {
+                cleanupAndExit()
             }
         }
     }
@@ -1239,6 +1463,13 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
         x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
         let topY = min(mouse.y - 16, visible.maxY - 6)
         let y = max(visible.minY + 8, topY - currentHeight)
+        if self.activityToken == nil {
+            self.activityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Aside Pulse panel visible"
+            )
+        }
+        effectView.state = .active
         panel.setFrame(NSRect(x: x, y: y, width: width, height: currentHeight), display: true)
         panel.invalidateShadow()
         panel.orderFrontRegardless()
@@ -1251,6 +1482,11 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
 
     func hidePanel() {
         panel.orderOut(nil)
+        effectView.state = .inactive
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
         isShown = false
         writePanelState(open: false)
         webView.evaluateJavaScript("window.__ASIDE_PULSE_HIDE__ && window.__ASIDE_PULSE_HIDE__();", completionHandler: nil)
@@ -1329,7 +1565,7 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
         case "hotspot_join":
             method = "POST"; path = "/v1/hotspot/join"; bodyObj = [:]; timeout = 30.0
         case "hotspot_disconnect":
-            method = "POST"; path = "/v1/hotspot/disconnect"; bodyObj = [:]; timeout = 15.0
+            method = "POST"; path = "/v1/hotspot/disconnect"; bodyObj = [:]; timeout = 25.0
         default:
             resolveJs(id, jsonObject: ["ok": false, "error": "unknown cmd"])
             return
@@ -1439,8 +1675,111 @@ func runPanel(_ args: [String]) -> Never {
     exit(0)
 }
 
+func runSelftest() {
+    var passed = 0
+    var failures: [String] = []
+
+    func check<T: Equatable>(_ name: String, _ actual: T, _ expected: T) {
+        if actual == expected {
+            passed += 1
+        } else {
+            failures.append("\(name): expected \(expected), got \(actual)")
+        }
+    }
+
+    check(
+        "previousSsid prioritized before visible preferred and capped at 3",
+        selectRestoreCandidates(
+            previousSsid: "StudioNet",
+            preferredSsids: ["HomeNet", "OfficeNet", "CafeNet", "BackupNet"],
+            visibleSsids: Set(["HomeNet", "OfficeNet", "StudioNet", "CafeNet"]),
+            excludeHotspotName: nil
+        ),
+        ["StudioNet", "HomeNet", "OfficeNet"]
+    )
+    check(
+        "deduplicates previousSsid and repeated preferred entries",
+        selectRestoreCandidates(
+            previousSsid: "HomeNet",
+            preferredSsids: ["HomeNet", "OfficeNet", "OfficeNet", "CafeNet"],
+            visibleSsids: Set(["HomeNet", "OfficeNet", "CafeNet"]),
+            excludeHotspotName: nil
+        ),
+        ["HomeNet", "OfficeNet", "CafeNet"]
+    )
+    check(
+        "skips invisible previousSsid when scan has visible networks",
+        selectRestoreCandidates(
+            previousSsid: "AwayNet",
+            preferredSsids: ["HomeNet", "OfficeNet", "CafeNet", "BackupNet"],
+            visibleSsids: Set(["OfficeNet", "CafeNet", "BackupNet"]),
+            excludeHotspotName: nil
+        ),
+        ["OfficeNet", "CafeNet", "BackupNet"]
+    )
+    check(
+        "excludes empty strings, hotspots, and excludeHotspotName case-insensitively",
+        selectRestoreCandidates(
+            previousSsid: "CustomSpot",
+            preferredSsids: ["", "   ", "Sample iPhone", "IPHONE-16", "customspot", "OfficeNet", "CafeNet"],
+            visibleSsids: Set(["CustomSpot", "Sample iPhone", "IPHONE-16", "customspot", "OfficeNet", "CafeNet"]),
+            excludeHotspotName: "CUSTOMSPOT"
+        ),
+        ["OfficeNet", "CafeNet"]
+    )
+    check(
+        "empty visibleSsids falls back to previousSsid plus top 2 non-hotspot preferred",
+        selectRestoreCandidates(
+            previousSsid: "StudioNet",
+            preferredSsids: ["Sample iPhone", "StudioNet", "HomeNet", "OfficeNet", "CafeNet"],
+            visibleSsids: Set(),
+            excludeHotspotName: nil
+        ),
+        ["StudioNet", "HomeNet", "OfficeNet"]
+    )
+    check(
+        "empty visibleSsids with nil previousSsid picks top 2 non-hotspot preferred",
+        selectRestoreCandidates(
+            previousSsid: nil,
+            preferredSsids: ["Sample iPhone", "CustomSpot", "HomeNet", "OfficeNet", "CafeNet"],
+            visibleSsids: Set(),
+            excludeHotspotName: "customspot"
+        ),
+        ["HomeNet", "OfficeNet"]
+    )
+    check(
+        "empty candidates when nothing eligible",
+        selectRestoreCandidates(
+            previousSsid: "Test iPhone",
+            preferredSsids: ["", "My iPhone", "ActiveSpot"],
+            visibleSsids: Set(["HomeNet"]),
+            excludeHotspotName: "activespot"
+        ),
+        []
+    )
+    check(
+        "preserves preferred priority order over visible set ordering",
+        selectRestoreCandidates(
+            previousSsid: nil,
+            preferredSsids: ["PriorityOne", "NotNearby", "PriorityTwo", "PriorityThree", "PriorityFour"],
+            visibleSsids: Set(["PriorityFour", "PriorityThree", "PriorityTwo", "PriorityOne"]),
+            excludeHotspotName: nil
+        ),
+        ["PriorityOne", "PriorityTwo", "PriorityThree"]
+    )
+
+    if !failures.isEmpty {
+        for failure in failures {
+            FileHandle.standardError.write(Data((failure + "\n").utf8))
+        }
+        printJson([("ok", "false"), ("passed", "\(passed)"), ("failed", "\(failures.count)")])
+        exit(1)
+    }
+    printJson([("ok", "true"), ("passed", "\(passed)")])
+}
+
 let args = CommandLine.arguments
-guard args.count >= 2 else { fail("usage: pulse-macos <power-info|dim|undim|brightness-watch|hotspot-status|hotspot-join|hotspot-disconnect|panel>") }
+guard args.count >= 2 else { fail("usage: pulse-macos <power-info|dim|undim|brightness-watch|hotspot-status|hotspot-join|hotspot-disconnect|panel|selftest>") }
 switch args[1] {
 case "power-info": powerInfo()
 case "dim": dim()
@@ -1450,5 +1789,6 @@ case "hotspot-status": hotspotStatus()
 case "hotspot-join": hotspotJoin()
 case "hotspot-disconnect": hotspotDisconnect()
 case "panel": runPanel(args)
+case "selftest": runSelftest()
 default: fail("unknown subcommand")
 }

@@ -376,10 +376,42 @@ export function createDaemonServer(options = {}) {
   let panelRestartDelayMs = 2000;
   let panelStartedAt = 0;
   let pendingOpenUrl = null;
+  let panelPollCache = null;
+  const panelPollCacheTtlMs = options.panelPollCacheTtlMs ?? 2000;
   let startedAtMs = Date.now();
   let actualPort = requestedPort;
   let started = false;
   let closed = false;
+
+  function invalidatePanelPollCache() {
+    panelPollCache = null;
+  }
+
+  function ensureKeepaliveTimer() {
+    if (closed || keepaliveTimer || sseClients.size === 0) return;
+    keepaliveTimer = setInterval(() => {
+      for (const res of Array.from(sseClients)) {
+        if (res.writableEnded || res.destroyed) {
+          sseClients.delete(res);
+          continue;
+        }
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          sseClients.delete(res);
+        }
+      }
+      if (sseClients.size === 0) stopKeepaliveTimer();
+    }, keepaliveMs);
+    keepaliveTimer.unref?.();
+  }
+
+  function stopKeepaliveTimer() {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  }
 
   function pidIsAlive(pid) {
     if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -528,6 +560,8 @@ export function createDaemonServer(options = {}) {
   }
 
   function scheduleNotifyBroadcast() {
+    invalidatePanelPollCache();
+    measurer.invalidateCache();
     if (closed || sseClients.size === 0) return;
     if (notifyDebounceTimer) clearTimeout(notifyDebounceTimer);
     notifyDebounceTimer = setTimeout(async () => {
@@ -566,7 +600,9 @@ export function createDaemonServer(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/v1/snapshot') {
-      const snapshot = await measuredSnapshot(measurer);
+      const lite = url.searchParams.get('lite') === '1';
+      const snapshot = await measuredSnapshot(measurer, { includeHotspotRefresh: !lite });
+      panelPollCache = { at: Date.now(), snapshot };
       return sendJson(res, 200, snapshot);
     }
 
@@ -604,6 +640,7 @@ export function createDaemonServer(options = {}) {
       }
       try {
         const prefs = measurer.writePrefs(body);
+        invalidatePanelPollCache();
         return sendJson(res, 200, { ok: true, prefs });
       } catch (err) {
         return sendJson(res, err.statusCode || 400, { ok: false, error: err.message || 'invalid prefs' });
@@ -619,7 +656,14 @@ export function createDaemonServer(options = {}) {
       const state = readPanelState();
       const openUrl = pendingOpenUrl;
       pendingOpenUrl = null;
-      const snapshot = await measuredSnapshot(measurer);
+      const nowMs = Date.now();
+      let snapshot;
+      if (panelPollCache && nowMs - panelPollCache.at < panelPollCacheTtlMs) {
+        snapshot = panelPollCache.snapshot;
+      } else {
+        snapshot = await measuredSnapshot(measurer, { includeHotspotRefresh: false });
+        panelPollCache = { at: nowMs, snapshot };
+      }
       return sendJson(res, 200, { ok: true, open: state.open, openUrl, snapshot });
     }
 
@@ -646,6 +690,7 @@ export function createDaemonServer(options = {}) {
         return sendJson(res, err.statusCode || 500, { ok: false, error: err.message || 'hotspot action failed' });
       }
       const snapshot = await measuredSnapshot(measurer);
+      panelPollCache = { at: Date.now(), snapshot };
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -659,9 +704,11 @@ export function createDaemonServer(options = {}) {
       });
       res.flushHeaders?.();
       sseClients.add(res);
+      ensureKeepaliveTimer();
 
       const cleanup = () => {
         sseClients.delete(res);
+        if (sseClients.size === 0) stopKeepaliveTimer();
         req.off('close', cleanup);
         res.off('close', cleanup);
         res.off('error', cleanup);
@@ -702,6 +749,7 @@ export function createDaemonServer(options = {}) {
         execFileAsync: options.notifyExecFileAsync
       });
       const snapshot = await measuredSnapshot(measurer);
+      panelPollCache = { at: Date.now(), snapshot };
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -727,6 +775,7 @@ export function createDaemonServer(options = {}) {
         execFileAsync: options.notifyExecFileAsync
       });
       const snapshot = await measuredSnapshot(measurer);
+      panelPollCache = { at: Date.now(), snapshot };
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -757,6 +806,7 @@ export function createDaemonServer(options = {}) {
         execFileAsync: options.notifyExecFileAsync
       });
       const snapshot = await measuredSnapshot(measurer);
+      panelPollCache = { at: Date.now(), snapshot };
       broadcastSnapshot(snapshot);
       return sendJson(res, 200, snapshot);
     }
@@ -824,21 +874,6 @@ export function createDaemonServer(options = {}) {
     startBrightnessWatcher();
     warmNativePanel();
 
-    keepaliveTimer = setInterval(() => {
-      for (const res of Array.from(sseClients)) {
-        if (res.writableEnded || res.destroyed) {
-          sseClients.delete(res);
-          continue;
-        }
-        try {
-          res.write(': keepalive\n\n');
-        } catch {
-          sseClients.delete(res);
-        }
-      }
-    }, keepaliveMs);
-    keepaliveTimer.unref?.();
-
     return { host, port: actualPort, token, stateDir };
   }
 
@@ -850,10 +885,7 @@ export function createDaemonServer(options = {}) {
       clearTimeout(notifyDebounceTimer);
       notifyDebounceTimer = null;
     }
-    if (keepaliveTimer) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = null;
-    }
+    stopKeepaliveTimer();
     if (notifyWatcher) {
       notifyWatcher.close();
       notifyWatcher = null;

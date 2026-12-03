@@ -24,7 +24,7 @@ function startPanelPoll() {
   const activeTimer = setInterval(async () => {
     if (panelPollBusy) return;
     panelPollTicks += 1;
-    if (panelPollTicks > 300) {
+    if (panelPollTicks > 120) {
       stopPanelPoll();
       return;
     }
@@ -47,7 +47,7 @@ function startPanelPoll() {
     } finally {
       if (panelPollTimer === activeTimer) panelPollBusy = false;
     }
-  }, 400);
+  }, 1000);
   panelPollTimer = activeTimer;
 }
 
@@ -180,7 +180,7 @@ async function applyState(state, focusedWindowId) {
 
 async function syncStatus(focusedWindowId) {
   try {
-    const state = await sendNative({ cmd: "status" });
+    const state = await sendNative({ cmd: "status", lite: true });
     await applyState(state, focusedWindowId);
     if (state?.ok && state?.daemonRunning && !nativePanelUnsupported) {
       chrome.action.setPopup({ popup: "" }).catch(() => {});
@@ -211,12 +211,12 @@ chrome.tabs.onActivated.addListener(() => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create("aside-pulse-poll", { periodInMinutes: 0.5 });
+  chrome.alarms.create("aside-pulse-poll", { periodInMinutes: 1 });
   syncStatus();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("aside-pulse-poll", { periodInMinutes: 0.5 });
+  chrome.alarms.create("aside-pulse-poll", { periodInMinutes: 1 });
   syncStatus();
 });
 

@@ -203,12 +203,13 @@ test('hotspot join seeds the cache from helper stdout so the next snapshot never
   }
 });
 
-test('hotspot disconnect seeds the cache from helper stdout so the next snapshot is ready', async () => {
-  const h = makeHotspotHarness({ disconnectStdout: '{"ok":true,"state":"ready","name":"test-phone"}\n' });
+test('hotspot disconnect seeds the cache and forwards restoredNetwork when reported', async () => {
+  const h = makeHotspotHarness({ disconnectStdout: '{"ok":true,"state":"ready","name":"test-phone","restoredNetwork":"HomeNet"}\n' });
   try {
     const result = await h.measurer.hotspotDisconnect();
     assert.equal(result.ok, true);
     assert.deepEqual(result.hotspot, { state: 'ready', name: 'test-phone' });
+    assert.equal(result.restoredNetwork, 'HomeNet');
 
     const after = await h.measurer.getSnapshot();
     assert.deepEqual(after.facts.hotspot, { state: 'ready', name: 'test-phone' });
@@ -235,18 +236,19 @@ test('hotspot action falls back to hotspot-status when stdout lacks a valid stat
   }
 });
 
-test('hotspot helper timeouts are 25s for join and 10s for disconnect', async () => {
+test('hotspot helper timeouts are 25s for join and 25s for disconnect', async () => {
   const h = makeHotspotHarness({
     joinStdout: '{"ok":true,"state":"connected","name":"test-phone"}\n',
-    disconnectStdout: '{"ok":true,"state":"none","name":null}\n'
+    disconnectStdout: '{"ok":true,"state":"none","name":null,"restoredNetwork":null}\n'
   });
   try {
     await h.measurer.hotspotJoin();
-    await h.measurer.hotspotDisconnect();
+    const disconnectResult = await h.measurer.hotspotDisconnect();
+    assert.equal(Object.hasOwn(disconnectResult, 'restoredNetwork'), false);
     const join = h.helperCalls.find((c) => c.args[0] === 'hotspot-join');
     const disconnect = h.helperCalls.find((c) => c.args[0] === 'hotspot-disconnect');
     assert.equal(join.timeout, 25000);
-    assert.equal(disconnect.timeout, 10000);
+    assert.equal(disconnect.timeout, 25000);
   } finally {
     h.cleanup();
   }
@@ -255,6 +257,12 @@ test('hotspot helper timeouts are 25s for join and 10s for disconnect', async ()
 test('native host uses a 30s default timeout for hotspot endpoints', async () => {
   const source = fs.readFileSync(new URL('../../pulse/host.mjs', import.meta.url), 'utf8');
   assert.ok(source.includes("'/v1/hotspot/') ? 30_000"), 'hotspot endpoints use a 30s default timeout');
+});
+
+test('macos helper sets 25s disconnect timeout and exposes selftest subcommand', async () => {
+  const source = fs.readFileSync(new URL('../../pulse/daemon/macos.swift', import.meta.url), 'utf8');
+  assert.ok(source.includes('path = "/v1/hotspot/disconnect"; bodyObj = [:]; timeout = 25.0'));
+  assert.ok(source.includes('case "selftest": runSelftest()'));
 });
 
 test('maybeDimDisplay dims when lid is closed without external display, skips external display, and undims on input', async () => {
@@ -301,5 +309,69 @@ test('maybeDimDisplay dims when lid is closed without external display, skips ex
     assert.equal(undims, 1);
   } finally {
     t.cleanup();
+  }
+});
+
+test('transient ps error never deletes caffeinate.pid and concurrent setAwake spawns only one caffeinate', async () => {
+  const t = tempState();
+  fs.mkdirSync(t.homeDir, { recursive: true });
+  let spawnCount = 0;
+  let psFails = false;
+  const measurer = createMeasurer({
+    homeDir: t.homeDir,
+    stateDir: t.stateDir,
+    execFileAsync: async (bin, args) => {
+      if (bin === '/usr/bin/pmset' && args.includes('batt')) return { stdout: batteryStdout('ac', 100), stderr: '' };
+      if (bin === '/usr/bin/pmset') return { stdout: 'System-wide power settings:\n SleepDisabled\t\t0\n', stderr: '' };
+      if (bin === '/usr/bin/sudo') {
+        const err = new Error('password required');
+        err.code = 1;
+        throw err;
+      }
+      if (bin === '/bin/ps') {
+        if (psFails) {
+          const err = new Error('ps timeout');
+          err.code = 'ETIMEDOUT';
+          throw err;
+        }
+        return { stdout: '/usr/bin/caffeinate -di\n', stderr: '' };
+      }
+      throw new Error(`unexpected ${bin}`);
+    },
+    measureAsideRunning: async () => true,
+    measureOffline: async () => false,
+    readDefaults: async () => ({ theme: 'dark' }),
+    spawnFn: () => {
+      spawnCount += 1;
+      return { pid: 991000 + spawnCount, unref() {} };
+    },
+    pidAlive: (pid) => pid === 991001,
+    killProcess: () => {}
+  });
+  try {
+    await Promise.all([measurer.setAwake('awake'), measurer.setAwake('awake')]);
+    assert.equal(spawnCount, 1);
+    assert.equal(fs.readFileSync(path.join(t.stateDir, 'caffeinate.pid'), 'utf8').trim(), '991001');
+
+    psFails = true;
+    measurer.invalidateCache();
+    assert.equal(await measurer.measureCaffeinateRunning(), true);
+    assert.equal(fs.existsSync(path.join(t.stateDir, 'caffeinate.pid')), true);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('lite snapshot skips background hotspot radio scan while full snapshot refreshes it', async () => {
+  const h = makeHotspotHarness({ statusStdout: '{"state":"ready","name":"test-phone"}\n' });
+  try {
+    await h.measurer.getSnapshot({ includeHotspotRefresh: false });
+    assert.equal(h.helperCalls.filter((c) => c.args[0] === 'hotspot-status').length, 0);
+
+    await h.measurer.getSnapshot({ includeHotspotRefresh: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.helperCalls.filter((c) => c.args[0] === 'hotspot-status').length, 1);
+  } finally {
+    h.cleanup();
   }
 });
