@@ -21,7 +21,49 @@ function batteryStdout(source, pct) {
   return `Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t${pct}%; discharging; 2:00 remaining present: true\n`;
 }
 
-function makeHarness({ source = 'battery', pct = 68, sudoOk = false, measureBatteryControl } = {}) {
+function networkRouteFixture({ usbConnected = true, usbPrimary = true } = {}) {
+  return {
+    status: usbConnected ? 'usb+wifi' : 'wifi',
+    detail: usbConnected
+      ? usbPrimary
+        ? 'iPhone USB (primary) + Wi-Fi'
+        : 'Wi-Fi (primary) + iPhone USB'
+      : 'Wi-Fi',
+    primary: usbPrimary
+      ? { service: 'iPhone USB', device: 'en9', kind: 'usb', address: '172.20.10.14' }
+      : { service: 'Wi-Fi', device: 'en0', kind: 'wifi', address: '10.101.1.105' },
+    services: [
+      {
+        service: 'iPhone USB',
+        device: 'en9',
+        kind: 'usb',
+        enabled: true,
+        connected: usbConnected,
+        primary: usbConnected && usbPrimary,
+        address: usbConnected ? '172.20.10.14' : null
+      },
+      {
+        service: 'Wi-Fi',
+        device: 'en0',
+        kind: 'wifi',
+        enabled: true,
+        connected: true,
+        primary: !usbPrimary,
+        address: '10.101.1.105'
+      }
+    ],
+    usbHotspot: {
+      connected: usbConnected,
+      primary: usbConnected && usbPrimary,
+      service: 'iPhone USB',
+      device: 'en9',
+      address: usbConnected ? '172.20.10.14' : null
+    },
+    canSwitch: false
+  };
+}
+
+function makeHarness({ source = 'battery', pct = 68, sudoOk = false, measureBatteryControl, measureNetworkRoute, measureHotspot } = {}) {
   const t = tempState();
   fs.mkdirSync(t.homeDir, { recursive: true });
   const sudoCalls = [];
@@ -47,6 +89,8 @@ function makeHarness({ source = 'battery', pct = 68, sudoOk = false, measureBatt
     measureAsideRunning: async () => true,
     measureOffline: async () => false,
     measureBatteryControl,
+    measureNetworkRoute,
+    measureHotspot,
     readDefaults: async () => ({ theme: 'dark' }),
     spawnFn: (bin, args) => {
       spawnCalls.push([bin, args]);
@@ -159,11 +203,77 @@ test('battery control appears under external.battery, validates, caches, and inv
   }
 });
 
-test('a custom exec harness without an injected battery reader never probes the host battery backends', async () => {
+test('network route upgrades ready hotspot state to connected usb and validates under external.network', async () => {
+  const networkRoute = networkRouteFixture();
+  let networkReads = 0;
+  const h = makeHarness({
+    measureNetworkRoute: async () => {
+      networkReads += 1;
+      return networkRoute;
+    },
+    measureHotspot: async () => ({ state: 'ready', name: 'test-phone' })
+  });
+  try {
+    const snapshot = await h.measurer.getSnapshot();
+    assert.deepEqual(snapshot.facts.hotspot, { state: 'connected', name: 'test-phone', transport: 'usb' });
+    assert.deepEqual(snapshot.external.network, networkRoute);
+    assert.deepEqual(validateSnapshot(snapshot).errors, []);
+    await h.measurer.getSnapshot();
+    assert.equal(networkReads, 1);
+    h.measurer.invalidateCache();
+    await h.measurer.getSnapshot();
+    assert.equal(networkReads, 2);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('network route marks an already-connected hotspot as usb only when usb is primary', async () => {
+  const primary = makeHarness({
+    measureNetworkRoute: async () => networkRouteFixture({ usbPrimary: true }),
+    measureHotspot: async () => ({ state: 'connected', name: 'test-phone' })
+  });
+  try {
+    const usbSnapshot = await primary.measurer.getSnapshot();
+    assert.deepEqual(usbSnapshot.facts.hotspot, { state: 'connected', name: 'test-phone', transport: 'usb' });
+  } finally {
+    primary.cleanup();
+  }
+
+  const secondary = makeHarness({
+    measureNetworkRoute: async () => networkRouteFixture({ usbPrimary: false }),
+    measureHotspot: async () => ({ state: 'connected', name: 'test-phone', transport: 'wifi' })
+  });
+  try {
+    const wifiSnapshot = await secondary.measurer.getSnapshot();
+    assert.deepEqual(wifiSnapshot.facts.hotspot, { state: 'connected', name: 'test-phone', transport: 'wifi' });
+  } finally {
+    secondary.cleanup();
+  }
+});
+
+test('showHotspot false keeps hotspot hidden even when usb tethering is connected', async () => {
+  const h = makeHarness({
+    measureNetworkRoute: async () => networkRouteFixture(),
+    measureHotspot: async () => ({ state: 'ready', name: 'test-phone' })
+  });
+  try {
+    h.measurer.writePrefs({ showHotspot: false });
+    const snapshot = await h.measurer.getSnapshot();
+    assert.deepEqual(snapshot.facts.hotspot, { state: 'none', name: null });
+    assert.equal(snapshot.prefs.showHotspot, false);
+    assert.deepEqual(validateSnapshot(snapshot).errors, []);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a custom exec harness without injected battery or network readers never probes host backends', async () => {
   const h = makeHarness();
   try {
     const snapshot = await h.measurer.getSnapshot();
     assert.equal(Object.hasOwn(snapshot.external, 'battery'), false);
+    assert.equal(Object.hasOwn(snapshot.external, 'network'), false);
     assert.deepEqual(validateSnapshot(snapshot).errors, []);
   } finally {
     h.cleanup();

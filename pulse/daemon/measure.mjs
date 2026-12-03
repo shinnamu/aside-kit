@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFileSync, ensureStateDir } from './auth.mjs';
 import { createBatteryControlReader } from './battery-control.mjs';
+import { createNetworkRouteReader } from './network-route.mjs';
 import { createSessions, sessionDirsFromEnv } from './sessions.mjs';
 
 const defaultExecFileAsync = promisify(execFile);
@@ -134,6 +135,7 @@ export function createMeasurer(options = {}) {
   const externalCacheTtlMs = options.externalCacheTtlMs ?? 5000;
   const hotspotCacheTtlMs = options.hotspotCacheTtlMs ?? 30_000;
   const batteryControlCacheTtlMs = options.batteryControlCacheTtlMs ?? 15_000;
+  const networkRouteCacheTtlMs = options.networkRouteCacheTtlMs ?? 10_000;
   const hasCustomExec = typeof options.execFileAsync === 'function';
   const hasCustomCaffeinateMatcher = typeof options.caffeinateProcessMatches === 'function';
 
@@ -153,6 +155,8 @@ export function createMeasurer(options = {}) {
   let hotspotRefresh = null;
   let batteryControlCache = null;
   let batteryControlReader = null;
+  let networkRouteCache = null;
+  let networkRouteReader = null;
   let caffeinateVerifyCache = null;
   let ownedCaffeinatePid = null;
   let asidePidCache = null;
@@ -261,7 +265,22 @@ export function createMeasurer(options = {}) {
   function normalizeHotspot(value) {
     const state = ['none', 'ready', 'waking', 'connected'].includes(value?.state) ? value.state : 'none';
     const name = typeof value?.name === 'string' && value.name.length > 0 ? value.name : null;
-    return { state, name };
+    const normalized = { state, name };
+    if (value?.transport === 'usb' || value?.transport === 'wifi') normalized.transport = value.transport;
+    return normalized;
+  }
+
+  function applyNetworkRouteToHotspot(hotspot, networkRoute, showHotspot) {
+    if (!showHotspot || networkRoute?.usbHotspot?.connected !== true) return hotspot;
+    if (hotspot.state !== 'connected') {
+      return {
+        state: 'connected',
+        name: hotspot.name ?? networkRoute.usbHotspot.service ?? 'iPhone USB',
+        transport: 'usb'
+      };
+    }
+    if (networkRoute.usbHotspot.primary === true) return { ...hotspot, transport: 'usb' };
+    return hotspot;
   }
 
   function measureSlackConnected() {
@@ -451,9 +470,10 @@ export function createMeasurer(options = {}) {
 
   async function measureHotspot(showHotspot = true, { allowRefresh = true } = {}) {
     try {
+      if (!showHotspot) return { state: 'none', name: null };
       if (typeof options.measureHotspot === 'function') return normalizeHotspot(await options.measureHotspot());
       if (options.hotspot && typeof options.hotspot === 'object') return normalizeHotspot(options.hotspot);
-      if (!showHotspot || !helperExists()) return { state: 'none', name: null };
+      if (!helperExists()) return { state: 'none', name: null };
       const nowMs = now().getTime();
       if (hotspotCache && nowMs - hotspotCache.at < hotspotCacheTtlMs) return hotspotCache.value;
       if (allowRefresh) refreshHotspotBackground();
@@ -666,7 +686,36 @@ export function createMeasurer(options = {}) {
     return value;
   }
 
-  function measureExternal({ asideRunning, slackConnected, batteryControl }) {
+  async function measureNetworkRoute() {
+    const nowMs = now().getTime();
+    if (networkRouteCache && nowMs - networkRouteCache.at < networkRouteCacheTtlMs) {
+      return networkRouteCache.value;
+    }
+    let value = null;
+    try {
+      if (typeof options.measureNetworkRoute === 'function') {
+        value = await options.measureNetworkRoute();
+      } else if (!hasCustomExec && process.platform === 'darwin') {
+        if (!networkRouteReader) {
+          networkRouteReader = createNetworkRouteReader({
+            execFileAsync,
+            now,
+            cacheTtlMs: networkRouteCacheTtlMs
+          });
+        }
+        value = await networkRouteReader.read();
+      }
+    } catch {
+      value = null;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.status !== 'string' || typeof value.detail !== 'string') {
+      value = null;
+    }
+    networkRouteCache = { at: nowMs, value };
+    return value;
+  }
+
+  function measureExternal({ asideRunning, slackConnected, batteryControl, networkRoute }) {
     const external = {
       aside: {
         status: asideRunning ? 'running' : 'stopped',
@@ -678,6 +727,7 @@ export function createMeasurer(options = {}) {
       }
     };
     if (batteryControl) external.battery = batteryControl;
+    if (networkRoute) external.network = networkRoute;
     return external;
   }
 
@@ -849,6 +899,8 @@ export function createMeasurer(options = {}) {
     offlineCache = null;
     batteryControlCache = null;
     batteryControlReader?.invalidate();
+    networkRouteCache = null;
+    networkRouteReader?.invalidate();
     caffeinateVerifyCache = null;
     asidePidCache = null;
   }
@@ -867,8 +919,9 @@ export function createMeasurer(options = {}) {
       defaults,
       power,
       offline,
-      hotspot,
-      batteryControl
+      measuredHotspot,
+      batteryControl,
+      networkRoute
     ] = await Promise.all([
       measurePmsetSleepDisabled(),
       measureCaffeinateRunning(),
@@ -877,8 +930,10 @@ export function createMeasurer(options = {}) {
       measurePower(),
       measureOffline(),
       measureHotspot(prefs.showHotspot, { allowRefresh: allowHotspotRefresh }),
-      measureBatteryControl()
+      measureBatteryControl(),
+      measureNetworkRoute()
     ]);
+    const hotspot = applyNetworkRouteToHotspot(measuredHotspot, networkRoute, prefs.showHotspot);
 
     const requestedMode = awakeCommand ? readRequestedAwake() : null;
     const delegatedAwake = requestedMode === 'awake';
@@ -916,7 +971,7 @@ export function createMeasurer(options = {}) {
         : 'sleep';
     const displayDimmed = sleepDisabled && await maybeDimDisplay(sleepDisabled, power.source);
 
-    const external = await measureExternal({ asideRunning, slackConnected, batteryControl });
+    const external = await measureExternal({ asideRunning, slackConnected, batteryControl, networkRoute });
 
     const asideLit = sleepDisabled && asideRunning;
     let asideHeadline;
