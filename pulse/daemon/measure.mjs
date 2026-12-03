@@ -483,13 +483,15 @@ export function createMeasurer(options = {}) {
     }
   }
 
-  async function runHotspotAction(action) {
+  async function runHotspotAction(action, actionOptions = {}) {
     if (typeof options.hotspotAction === 'function') {
-      const result = await options.hotspotAction(action);
+      const result = await options.hotspotAction(action, actionOptions);
       return result && typeof result === 'object' ? result : { ok: true };
     }
     if (!helperExists()) throw invalidError('hotspot helper unavailable', 501);
-    const res = await runCmd(helperPath, [`hotspot-${action}`], 25_000);
+    const args = [`hotspot-${action}`];
+    if (action === 'join' && actionOptions?.force === true) args.push('--force');
+    const res = await runCmd(helperPath, args, 25_000);
     if (!res.ok) throw invalidError(res.stderr.trim() || res.error || `hotspot ${action} failed`, 500);
     let seeded = false;
     let restoredNetwork = null;
@@ -1114,7 +1116,7 @@ export function createMeasurer(options = {}) {
     loadPrefs,
     writePrefs,
     setAwake,
-    hotspotJoin: () => runHotspotAction('join'),
+    hotspotJoin: (actionOptions) => runHotspotAction('join', actionOptions),
     hotspotDisconnect: () => runHotspotAction('disconnect'),
     invalidateCache,
     getSnapshot,

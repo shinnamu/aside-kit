@@ -21,6 +21,7 @@ import {
   VALID_AWAKE_MODES
 } from './measure.mjs';
 import { createDarwinNotifyWatcher, postDarwinNotify } from './notify.mjs';
+import { createHotspotKeeper } from './hotspot-keeper.mjs';
 import { validateSnapshot } from '../contract.mjs';
 import { formatScheduleLabel } from '../schedule-label.mjs';
 
@@ -312,6 +313,46 @@ export function createDaemonServer(options = {}) {
   const disablePanelWarm =
     options.disablePanelWarm ??
     process.env.ASIDE_PULSE_DISABLE_PANEL_WARM === '1';
+
+  const disableHotspotKeeper =
+    options.disableHotspotKeeper ??
+    process.env.ASIDE_PULSE_DISABLE_HOTSPOT_KEEPER === '1';
+
+  const enableHotspotKeeper =
+    options.enableHotspotKeeper === true ||
+    (!disableHotspotKeeper &&
+      !options.execFileAsync &&
+      process.platform === 'darwin' &&
+      fs.existsSync(helperPath));
+
+  const hotspotKeeper = enableHotspotKeeper
+    ? createHotspotKeeper({
+        getSnapshot: (snapOpts) => measuredSnapshot(measurer, snapOpts),
+        invalidateCache: () => {
+          invalidatePanelPollCache();
+          measurer.invalidateCache();
+        },
+        joinHotspot: (joinOpts) => measurer.hotspotJoin(joinOpts),
+        onReconnected: async () => {
+          const snapshot = await measuredSnapshot(measurer);
+          panelPollCache = { at: Date.now(), snapshot };
+          broadcastSnapshot(snapshot);
+        },
+        probeInternet: options.probeInternet,
+        onlineIntervalMs: options.hotspotKeeperOnlineIntervalMs,
+        confirmIntervalMs: options.hotspotKeeperConfirmIntervalMs,
+        retryBackoffMs: options.hotspotKeeperRetryBackoffMs,
+        confirmFailures: options.hotspotKeeperConfirmFailures,
+        log:
+          options.hotspotKeeperLog ??
+          ((entry) => {
+            try {
+              process.stdout.write(`${JSON.stringify({ ...entry, at: new Date().toISOString() })}\n`);
+            } catch {
+            }
+          })
+      })
+    : null;
 
   function startBrightnessWatcher() {
     if (closed || disableBrightnessWatch || process.platform !== 'darwin') return;
@@ -684,8 +725,13 @@ export function createDaemonServer(options = {}) {
 
     if (method === 'POST' && (pathname === '/v1/hotspot/join' || pathname === '/v1/hotspot/disconnect')) {
       try {
-        if (pathname.endsWith('/join')) await measurer.hotspotJoin();
-        else await measurer.hotspotDisconnect();
+        if (pathname.endsWith('/join')) {
+          hotspotKeeper?.markUserJoined();
+          await measurer.hotspotJoin();
+        } else {
+          hotspotKeeper?.markUserDisconnected();
+          await measurer.hotspotDisconnect();
+        }
       } catch (err) {
         return sendJson(res, err.statusCode || 500, { ok: false, error: err.message || 'hotspot action failed' });
       }
@@ -801,6 +847,7 @@ export function createDaemonServer(options = {}) {
           error: err.message || 'awake command failed'
         });
       }
+      if (body.mode === 'awake') hotspotKeeper?.markUserJoined();
       await postDarwinNotify(identityContract.awakeNotifyKey, {
         disabled: disableNotifyPost,
         execFileAsync: options.notifyExecFileAsync
@@ -873,6 +920,7 @@ export function createDaemonServer(options = {}) {
 
     startBrightnessWatcher();
     warmNativePanel();
+    hotspotKeeper?.start();
 
     return { host, port: actualPort, token, stateDir };
   }
@@ -880,6 +928,8 @@ export function createDaemonServer(options = {}) {
   async function close() {
     if (closed) return;
     closed = true;
+
+    hotspotKeeper?.stop();
 
     if (notifyDebounceTimer) {
       clearTimeout(notifyDebounceTimer);

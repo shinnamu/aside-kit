@@ -719,9 +719,21 @@ func interface() -> CWInterface? {
     return client.interface()
 }
 
-func looksLikeHotspot(_ ssid: String?) -> Bool {
+func looksLikeHotspot(_ ssid: String?, savedName: String? = nil) -> Bool {
     guard let ssid else { return false }
-    return ssid.range(of: "iphone", options: .caseInsensitive) != nil
+    let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return false }
+    if trimmed.range(of: "iphone", options: .caseInsensitive) != nil { return true }
+    if let saved = savedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !saved.isEmpty,
+       trimmed.caseInsensitiveCompare(saved) == .orderedSame {
+        return true
+    }
+    return false
+}
+
+func looksLikeKnownHotspot(_ ssid: String?) -> Bool {
+    return looksLikeHotspot(ssid, savedName: readSavedHotspotName())
 }
 
 func hotspotStateFileUrl() -> URL {
@@ -907,14 +919,15 @@ func stopSharingSession(_ session: NSObject) {
 
 func hotspotNetwork(_ iface: CWInterface) -> CWNetwork? {
     guard let networks = try? iface.scanForNetworks(withSSID: nil) else { return nil }
-    return networks.first { looksLikeHotspot($0.ssid) }
+    let saved = readSavedHotspotName()
+    return networks.first { looksLikeHotspot($0.ssid, savedName: saved) }
 }
 
 func hotspotStatus() {
     let iface = interface()
     let ifaceName = iface?.interfaceName ?? "en0"
     let currentSsid = iface?.ssid()
-    if looksLikeHotspot(currentSsid) {
+    if looksLikeKnownHotspot(currentSsid) {
         printJson([("state", "\"connected\""), ("name", "\"\(jsonEscape(currentSsid ?? ""))\"")])
         return
     }
@@ -967,15 +980,16 @@ func joinWifiViaNetworksetup(ifaceName: String, ssid: String, password: String?)
     var args = ["-setairportnetwork", ifaceName, ssid]
     if let password, !password.isEmpty { args.append(password) }
     var lastError = "join failed"
-    for attempt in 0..<2 {
-        if attempt > 0 { Thread.sleep(forTimeInterval: 1.0) }
+    let retryDelays: [TimeInterval] = [0.0, 1.2, 2.0]
+    for (attempt, delay) in retryDelays.enumerated() {
+        if attempt > 0 { Thread.sleep(forTimeInterval: delay) }
         let result = runNetworksetup(args)
         let output = result.output
         let hasErrorText = output.contains("Failed to join") || output.contains("Could not find") || output.contains("Error:")
         if result.status == 0 && !hasErrorText {
-            let deadline = Date(timeIntervalSinceNow: 6.0)
+            let deadline = Date(timeIntervalSinceNow: 8.0)
             while Date() < deadline {
-                if let iface = interface(), isPersonalHotspotGateway(ifaceName) || looksLikeHotspot(iface.ssid()) {
+                if let iface = interface(), isPersonalHotspotGateway(ifaceName) || looksLikeHotspot(iface.ssid(), savedName: ssid) {
                     return nil
                 }
                 Thread.sleep(forTimeInterval: 0.25)
@@ -1027,21 +1041,25 @@ func waitForNonHotspotIPv4(_ ifaceName: String, timeout: TimeInterval) -> Bool {
     return hasNonHotspotIPv4(ifaceName)
 }
 
-func hotspotJoin() {
+func hotspotJoin(force: Bool = false) {
     guard let iface = interface() else { fail("wi-fi unavailable") }
     let ifaceName = iface.interfaceName ?? "en0"
-    if looksLikeHotspot(iface.ssid()) || isPersonalHotspotGateway(ifaceName) {
+    if !force && (looksLikeKnownHotspot(iface.ssid()) || isPersonalHotspotGateway(ifaceName)) {
         let name = iface.ssid() ?? readSavedHotspotName() ?? "Personal Hotspot"
         printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(name))\"")])
         return
     }
     let previousSsid: String?
-    if let raw = iface.ssid(), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !looksLikeHotspot(raw) {
+    if let raw = iface.ssid(), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !looksLikeKnownHotspot(raw) {
         previousSsid = raw
     } else {
-        previousSsid = nil
+        previousSsid = readSavedHotspotState()?.previousSsid
     }
-    if let found = browseInstantHotspots(timeout: 2.5), let target = found.devices.first {
+    if force {
+        iface.disassociate()
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+    if let found = browseInstantHotspots(timeout: 4.0), let target = found.devices.first {
         defer { stopSharingSession(found.session) }
         let sel = NSSelectorFromString("enableRemoteHotspotForDevice:withCompletionHandler:")
         if found.session.responds(to: sel), let method = class_getInstanceMethod(type(of: found.session), sel) {
@@ -1060,7 +1078,7 @@ func hotspotJoin() {
                 done = true
             }
             imp(found.session, sel, target.object, completion)
-            let deadline = Date(timeIntervalSinceNow: 12.0)
+            let deadline = Date(timeIntervalSinceNow: 10.0)
             while !done && Date() < deadline {
                 RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
             }
@@ -1075,22 +1093,33 @@ func hotspotJoin() {
             }
         }
     }
-    guard let network = hotspotNetwork(iface) else { fail("no iphone nearby") }
-    if let ssid = network.ssid, !ssid.isEmpty {
-        if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: nil) {
+    if let network = hotspotNetwork(iface) {
+        if let ssid = network.ssid, !ssid.isEmpty {
+            if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: nil) {
+                fail(joinError)
+            }
+            writeSavedHotspotState(name: ssid, previousSsid: previousSsid)
+            printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(ssid))\"")])
+            return
+        }
+        do {
+            try iface.associate(to: network, password: nil)
+            writeSavedHotspotState(name: network.ssid, previousSsid: previousSsid)
+            printJson([("ok", "true"), ("state", "\"connected\"")])
+            return
+        } catch {
+            fail(error.localizedDescription)
+        }
+    }
+    if let saved = readSavedHotspotName(), !saved.isEmpty {
+        if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: saved, password: nil) {
             fail(joinError)
         }
-        writeSavedHotspotState(name: ssid, previousSsid: previousSsid)
-        printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(ssid))\"")])
+        writeSavedHotspotState(name: saved, previousSsid: previousSsid)
+        printJson([("ok", "true"), ("state", "\"connected\""), ("name", "\"\(jsonEscape(saved))\"")])
         return
     }
-    do {
-        try iface.associate(to: network, password: nil)
-        writeSavedHotspotState(name: network.ssid, previousSsid: previousSsid)
-        printJson([("ok", "true"), ("state", "\"connected\"")])
-    } catch {
-        fail(error.localizedDescription)
-    }
+    fail("no iphone nearby")
 }
 
 func hotspotDisconnect() {
@@ -1767,6 +1796,16 @@ func runSelftest() {
         ),
         ["PriorityOne", "PriorityTwo", "PriorityThree"]
     )
+    check(
+        "looksLikeHotspot matches custom saved hotspot name case-insensitively",
+        looksLikeHotspot("TravelPhone-1", savedName: "travelphone-1"),
+        true
+    )
+    check(
+        "looksLikeHotspot rejects unrelated ssid even with saved hotspot name",
+        looksLikeHotspot("CafeWifi", savedName: "travelphone-1"),
+        false
+    )
 
     if !failures.isEmpty {
         for failure in failures {
@@ -1786,7 +1825,7 @@ case "dim": dim()
 case "undim": undim()
 case "brightness-watch": runBrightnessWatch(args)
 case "hotspot-status": hotspotStatus()
-case "hotspot-join": hotspotJoin()
+case "hotspot-join": hotspotJoin(force: args.contains("--force"))
 case "hotspot-disconnect": hotspotDisconnect()
 case "panel": runPanel(args)
 case "selftest": runSelftest()
