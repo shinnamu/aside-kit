@@ -254,7 +254,6 @@ describe('aside-pulse integration verification', () => {
       ['security find-generic', '-password'],
       ['ohmbajljaeiollpag', 'fkoibfhlipmeghc'],
       ['mag', 'pie'],
-      ['bat', 'fi'],
       ['awake', '-bar'],
       ['\uB098\uBB34'],
       ['\uC720\uC9C4']

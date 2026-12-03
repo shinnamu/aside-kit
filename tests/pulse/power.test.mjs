@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createMeasurer, evaluateBatteryAutoSleep, validatePrefs, DEFAULT_PREFS } from '../../pulse/daemon/measure.mjs';
+import { validateSnapshot } from '../../pulse/contract.mjs';
 
 function tempState() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aside-pulse-power-test-'));
@@ -20,7 +21,7 @@ function batteryStdout(source, pct) {
   return `Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t${pct}%; discharging; 2:00 remaining present: true\n`;
 }
 
-function makeHarness({ source = 'battery', pct = 68, sudoOk = false } = {}) {
+function makeHarness({ source = 'battery', pct = 68, sudoOk = false, measureBatteryControl } = {}) {
   const t = tempState();
   fs.mkdirSync(t.homeDir, { recursive: true });
   const sudoCalls = [];
@@ -45,6 +46,7 @@ function makeHarness({ source = 'battery', pct = 68, sudoOk = false } = {}) {
     execFileAsync,
     measureAsideRunning: async () => true,
     measureOffline: async () => false,
+    measureBatteryControl,
     readDefaults: async () => ({ theme: 'dark' }),
     spawnFn: (bin, args) => {
       spawnCalls.push([bin, args]);
@@ -119,6 +121,50 @@ test('offline and hotspot measurements are injectable and fall back cleanly', as
     const fallback = await h.measurer.getSnapshot();
     assert.equal(fallback.facts.offline, false);
     assert.deepEqual(fallback.facts.hotspot, { state: 'none', name: null });
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('battery control appears under external.battery, validates, caches, and invalidates cleanly', async () => {
+  const batteryControl = {
+    status: 'holding',
+    detail: 'batt · range 75-80%',
+    provider: 'batt',
+    chargeLimit: 80,
+    lowerLimit: 75,
+    sailing: true,
+    temperatureC: null,
+    chargeOnceTarget: null,
+    mode: 'adapter'
+  };
+  let batteryReads = 0;
+  const h = makeHarness({
+    measureBatteryControl: async () => {
+      batteryReads += 1;
+      return batteryControl;
+    }
+  });
+  try {
+    const snapshot = await h.measurer.getSnapshot();
+    assert.deepEqual(snapshot.external.battery, batteryControl);
+    assert.deepEqual(validateSnapshot(snapshot).errors, []);
+    await h.measurer.getSnapshot();
+    assert.equal(batteryReads, 1);
+    h.measurer.invalidateCache();
+    await h.measurer.getSnapshot();
+    assert.equal(batteryReads, 2);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a custom exec harness without an injected battery reader never probes the host battery backends', async () => {
+  const h = makeHarness();
+  try {
+    const snapshot = await h.measurer.getSnapshot();
+    assert.equal(Object.hasOwn(snapshot.external, 'battery'), false);
+    assert.deepEqual(validateSnapshot(snapshot).errors, []);
   } finally {
     h.cleanup();
   }

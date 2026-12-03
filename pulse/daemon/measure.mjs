@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFileSync, ensureStateDir } from './auth.mjs';
+import { createBatteryControlReader } from './battery-control.mjs';
 import { createSessions, sessionDirsFromEnv } from './sessions.mjs';
 
 const defaultExecFileAsync = promisify(execFile);
@@ -132,6 +133,7 @@ export function createMeasurer(options = {}) {
   });
   const externalCacheTtlMs = options.externalCacheTtlMs ?? 5000;
   const hotspotCacheTtlMs = options.hotspotCacheTtlMs ?? 30_000;
+  const batteryControlCacheTtlMs = options.batteryControlCacheTtlMs ?? 15_000;
   const hasCustomExec = typeof options.execFileAsync === 'function';
   const hasCustomCaffeinateMatcher = typeof options.caffeinateProcessMatches === 'function';
 
@@ -149,6 +151,8 @@ export function createMeasurer(options = {}) {
   let offlineCache = null;
   let hotspotCache = null;
   let hotspotRefresh = null;
+  let batteryControlCache = null;
+  let batteryControlReader = null;
   let caffeinateVerifyCache = null;
   let ownedCaffeinatePid = null;
   let asidePidCache = null;
@@ -632,8 +636,38 @@ export function createMeasurer(options = {}) {
     return value;
   }
 
-  function measureExternal({ asideRunning, slackConnected }) {
-    return {
+  async function measureBatteryControl() {
+    const nowMs = now().getTime();
+    if (batteryControlCache && nowMs - batteryControlCache.at < batteryControlCacheTtlMs) {
+      return batteryControlCache.value;
+    }
+    let value = null;
+    try {
+      if (typeof options.measureBatteryControl === 'function') {
+        value = await options.measureBatteryControl();
+      } else if (!hasCustomExec && process.platform === 'darwin') {
+        if (!batteryControlReader) {
+          batteryControlReader = createBatteryControlReader({
+            homeDir,
+            execFileAsync,
+            now,
+            cacheTtlMs: batteryControlCacheTtlMs
+          });
+        }
+        value = await batteryControlReader.read();
+      }
+    } catch {
+      value = null;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.status !== 'string' || typeof value.detail !== 'string') {
+      value = null;
+    }
+    batteryControlCache = { at: nowMs, value };
+    return value;
+  }
+
+  function measureExternal({ asideRunning, slackConnected, batteryControl }) {
+    const external = {
       aside: {
         status: asideRunning ? 'running' : 'stopped',
         detail: asideRunning
@@ -643,6 +677,8 @@ export function createMeasurer(options = {}) {
           : 'Aside is stopped'
       }
     };
+    if (batteryControl) external.battery = batteryControl;
+    return external;
   }
 
   function composeParts({ facts, headline, lit, mode, awake, external }) {
@@ -811,6 +847,8 @@ export function createMeasurer(options = {}) {
   function invalidateCache() {
     defaultsCache = null;
     offlineCache = null;
+    batteryControlCache = null;
+    batteryControlReader?.invalidate();
     caffeinateVerifyCache = null;
     asidePidCache = null;
   }
@@ -829,7 +867,8 @@ export function createMeasurer(options = {}) {
       defaults,
       power,
       offline,
-      hotspot
+      hotspot,
+      batteryControl
     ] = await Promise.all([
       measurePmsetSleepDisabled(),
       measureCaffeinateRunning(),
@@ -837,7 +876,8 @@ export function createMeasurer(options = {}) {
       measureDefaults(),
       measurePower(),
       measureOffline(),
-      measureHotspot(prefs.showHotspot, { allowRefresh: allowHotspotRefresh })
+      measureHotspot(prefs.showHotspot, { allowRefresh: allowHotspotRefresh }),
+      measureBatteryControl()
     ]);
 
     const requestedMode = awakeCommand ? readRequestedAwake() : null;
@@ -876,7 +916,7 @@ export function createMeasurer(options = {}) {
         : 'sleep';
     const displayDimmed = sleepDisabled && await maybeDimDisplay(sleepDisabled, power.source);
 
-    const external = await measureExternal({ asideRunning, slackConnected });
+    const external = await measureExternal({ asideRunning, slackConnected, batteryControl });
 
     const asideLit = sleepDisabled && asideRunning;
     let asideHeadline;
