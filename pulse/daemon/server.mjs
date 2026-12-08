@@ -644,7 +644,8 @@ export function createDaemonServer(options = {}) {
 
     if (method === 'GET' && pathname === '/v1/snapshot') {
       const lite = url.searchParams.get('lite') === '1';
-      const snapshot = await measuredSnapshot(measurer, { includeHotspotRefresh: !lite });
+      const includeHotspotRefresh = !lite && url.searchParams.get('hotspot') === '1';
+      const snapshot = await measuredSnapshot(measurer, { includeHotspotRefresh });
       panelPollCache = { at: Date.now(), snapshot };
       return sendJson(res, 200, snapshot);
     }

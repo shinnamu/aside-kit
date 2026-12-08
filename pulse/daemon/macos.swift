@@ -873,6 +873,7 @@ struct InstantHotspotEntry {
             guard let obj = item as? NSObject else { continue }
             guard let name = obj.value(forKey: "deviceName") as? String, !name.isEmpty else { continue }
             let group = (obj.value(forKey: "group") as? NSNumber)?.intValue ?? 99
+            guard group == 1 else { continue }
             let signal = (obj.value(forKey: "signalStrength") as? NSNumber)?.intValue ?? 0
             parsed.append(InstantHotspotEntry(object: obj, name: name, group: group, signal: signal))
         }
@@ -1587,7 +1588,7 @@ final class PulsePanelController: NSObject, WKScriptMessageHandler, WKNavigation
         var timeout: TimeInterval = 2.5
         switch cmd {
         case "status":
-            method = "GET"; path = "/v1/snapshot"
+            method = "GET"; path = isShown ? "/v1/snapshot?hotspot=1" : "/v1/snapshot"
         case "routines":
             method = "GET"; path = "/v1/routines"
         case "set_awake":

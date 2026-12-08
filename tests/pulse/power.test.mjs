@@ -518,9 +518,10 @@ test('transient ps error never deletes caffeinate.pid and concurrent setAwake sp
   }
 });
 
-test('lite snapshot skips background hotspot radio scan while full snapshot refreshes it', async () => {
+test('default and lite snapshots skip background hotspot radio scan unless explicitly requested', async () => {
   const h = makeHotspotHarness({ statusStdout: '{"state":"ready","name":"test-phone"}\n' });
   try {
+    await h.measurer.getSnapshot();
     await h.measurer.getSnapshot({ includeHotspotRefresh: false });
     assert.equal(h.helperCalls.filter((c) => c.args[0] === 'hotspot-status').length, 0);
 

@@ -468,7 +468,7 @@ export function createMeasurer(options = {}) {
       });
   }
 
-  async function measureHotspot(showHotspot = true, { allowRefresh = true } = {}) {
+  async function measureHotspot(showHotspot = true, { allowRefresh = false } = {}) {
     try {
       if (!showHotspot) return { state: 'none', name: null };
       if (typeof options.measureHotspot === 'function') return normalizeHotspot(await options.measureHotspot());
@@ -912,7 +912,7 @@ export function createMeasurer(options = {}) {
     const prefs = loadPrefs();
     const slackConnected = measureSlackConnected();
     const agentActiveCount = measureAgents();
-    const allowHotspotRefresh = snapshotOptions.includeHotspotRefresh !== false;
+    const allowHotspotRefresh = snapshotOptions.includeHotspotRefresh === true;
 
     const [
       initialPmsetSleepDisabled,

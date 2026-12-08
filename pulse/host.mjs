@@ -128,7 +128,7 @@ async function localCommand(req, context) {
   const measurer = context.measurer;
   switch (req.cmd) {
     case 'status':
-      return localSnapshot(context, { includeHotspotRefresh: req.lite !== true });
+      return localSnapshot(context, { includeHotspotRefresh: req.hotspot === true });
     case 'routines':
       return readRoutinesSnapshot({
         dbPath: routinesDbPath(context),
@@ -188,7 +188,11 @@ async function localCommand(req, context) {
 function proxySpec(req) {
   switch (req?.cmd) {
     case 'status':
-      return ['GET', req.lite === true ? '/v1/snapshot?lite=1' : '/v1/snapshot', null];
+      return [
+        'GET',
+        req.lite === true ? '/v1/snapshot?lite=1' : req.hotspot === true ? '/v1/snapshot?hotspot=1' : '/v1/snapshot',
+        null
+      ];
     case 'routines':
       return ['GET', '/v1/routines', null];
     case 'set_mode':
