@@ -172,8 +172,7 @@ See [`pulse/README.md`](./pulse/README.md) and [`pulse/README.en.md`](./pulse/RE
 ## Roadmap
 
 - v2.0 reorganized the kit into the three axes (`order/`, `pulse/`, `panel/`), removed Python so `order/output.mjs` is the single source of rules, turned cards into always-on built-in parts (`createCards`), and re-stamped the public surface at 20 names.
-- [shinnamu/aside-letta-brain](https://github.com/shinnamu/aside-letta-brain): Isolated-inbox MCP bridge connecting Aside Browser to Letta and Are.na taste curation.
-- [shinnamu/discord-agent-mcp](https://github.com/shinnamu/discord-agent-mcp): Lean Discord MCP server for Poke and Aside agents.
+- Companion repositories in the same account: `aside-letta-brain` (isolated-inbox MCP bridge connecting Aside Browser to Letta and Are.na taste curation) and `discord-agent-mcp` (lean Discord MCP server for Poke and Aside agents).
 
 ## License
 
