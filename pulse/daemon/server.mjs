@@ -339,8 +339,10 @@ export function createDaemonServer(options = {}) {
           broadcastSnapshot(snapshot);
         },
         probeInternet: options.probeInternet,
+        now: options.now ? () => options.now().getTime() : undefined,
         onlineIntervalMs: options.hotspotKeeperOnlineIntervalMs,
         confirmIntervalMs: options.hotspotKeeperConfirmIntervalMs,
+        postReconnectGraceMs: options.hotspotKeeperPostReconnectGraceMs,
         retryBackoffMs: options.hotspotKeeperRetryBackoffMs,
         confirmFailures: options.hotspotKeeperConfirmFailures,
         log:
@@ -726,8 +728,8 @@ export function createDaemonServer(options = {}) {
     if (method === 'POST' && (pathname === '/v1/hotspot/join' || pathname === '/v1/hotspot/disconnect')) {
       try {
         if (pathname.endsWith('/join')) {
-          hotspotKeeper?.markUserJoined();
           await measurer.hotspotJoin();
+          hotspotKeeper?.markUserJoined();
         } else {
           hotspotKeeper?.markUserDisconnected();
           await measurer.hotspotDisconnect();
@@ -847,7 +849,6 @@ export function createDaemonServer(options = {}) {
           error: err.message || 'awake command failed'
         });
       }
-      if (body.mode === 'awake') hotspotKeeper?.markUserJoined();
       await postDarwinNotify(identityContract.awakeNotifyKey, {
         disabled: disableNotifyPost,
         execFileAsync: options.notifyExecFileAsync

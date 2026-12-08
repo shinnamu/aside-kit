@@ -1055,9 +1055,11 @@ func hotspotJoin(force: Bool = false) {
     } else {
         previousSsid = readSavedHotspotState()?.previousSsid
     }
-    if force {
-        iface.disassociate()
-        Thread.sleep(forTimeInterval: 0.5)
+    func disassociateIfForced() {
+        if force {
+            iface.disassociate()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
     }
     if let found = browseInstantHotspots(timeout: 4.0), let target = found.devices.first {
         defer { stopSharingSession(found.session) }
@@ -1084,6 +1086,7 @@ func hotspotJoin(force: Bool = false) {
             }
             if let errMsg { fail(errMsg) }
             if let ssid = infoName, !ssid.isEmpty {
+                disassociateIfForced()
                 if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: infoPassword) {
                     fail(joinError)
                 }
@@ -1094,6 +1097,7 @@ func hotspotJoin(force: Bool = false) {
         }
     }
     if let network = hotspotNetwork(iface) {
+        disassociateIfForced()
         if let ssid = network.ssid, !ssid.isEmpty {
             if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: ssid, password: nil) {
                 fail(joinError)
@@ -1111,7 +1115,8 @@ func hotspotJoin(force: Bool = false) {
             fail(error.localizedDescription)
         }
     }
-    if let saved = readSavedHotspotName(), !saved.isEmpty {
+    if !hasNonHotspotIPv4(ifaceName), let saved = readSavedHotspotName(), !saved.isEmpty {
+        disassociateIfForced()
         if let joinError = joinWifiViaNetworksetup(ifaceName: ifaceName, ssid: saved, password: nil) {
             fail(joinError)
         }
