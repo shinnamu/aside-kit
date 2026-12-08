@@ -1,6 +1,6 @@
 # aside-kit
 
-[한국어 README](./README.md) · [Introduction page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
+[한국어 README](./README.ko.md) · [Introduction page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
 
 ![aside-kit hero](./assets/github-hero.png)
 
@@ -97,6 +97,20 @@ One `createGate({ ownerId, stateDir })` binds four things in a fixed order (owne
 - **The Stop button halts everything, not part of it.** `gate.halt` writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously, aborts the `AbortSignal`, calls `onHalt`, and only then traces (a trace failure cannot keep the halt from happening). A receiver restarts halted, and `post`, `edit` and `stream` in `panel/slack/cli/slack.mjs` exit with code 3 while the file exists. The optional `ON_HALT_CMD` is a hook with the same shape as `ON_ACTION_CMD` that tells the agent runtime to stop. Resuming is an explicit act: the owner runs `node panel/slack/receiver.mjs resume` and restarts the receiver, and it is traced. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent.
 - **Hook child processes do not inherit `SLACK_APP_TOKEN`.** Only the bot token remains.
 
+## Surface gallery: Slack control panel & Pulse
+
+Every asset below is captured from the live local setup and included in [`assets/`](./assets/).
+
+| Surface | Preview | What it shows |
+|---|---|---|
+| Overview hero | ![aside-kit hero](./assets/github-hero.png) | `order/` output contract, `panel/slack/` buttons, `pulse/` 1-bit status dot, and macOS `NSPanel` |
+| Pulse toolbar dot | ![aside-kit pulse demo](./assets/pulse-demo.gif) | Browser toolbar 1-bit status dot and macOS `NSPanel` popover toggle |
+| Slack Apps home (`/routines`) | ![Slack Routines Home](./assets/slack-apps-home-real.jpg) | Live Pulse awake/power state alongside active and paused routines |
+| Slack thread & gate | ![Slack thread and buttons](./assets/slack-thread.png) | Numbered choice buttons (`Submit` / `Cancel` or `1.` / `2.`) with automatic thread split |
+| Mobile Slack (Light) | ![Mobile Slack Home Light](./assets/slack-home-real.jpg) | iPhone Slack home with `Agent`, `Browser`, and `Routines` apps |
+| Mobile Slack (Dark) | ![Mobile Slack Home Dark](./assets/slack-dark-real.jpg) | Dark-mode mobile control panel with workspace and channel layout |
+| Before 4-app split | ![Before 4-app split](./assets/slack-before-real.jpg) | Earlier single-app Slack home before splitting `Agent`, `Browser`, and `Routines` |
+
 ## Packages
 
 | Package | Supported environments | What it does | Docs |
@@ -158,7 +172,8 @@ See [`pulse/README.md`](./pulse/README.md) and [`pulse/README.en.md`](./pulse/RE
 ## Roadmap
 
 - v2.0 reorganized the kit into the three axes (`order/`, `pulse/`, `panel/`), removed Python so `order/output.mjs` is the single source of rules, turned cards into always-on built-in parts (`createCards`), and re-stamped the public surface at 20 names.
-- A Letta bridge is being considered as a separate experimental feature.
+- [shinnamu/aside-letta-brain](https://github.com/shinnamu/aside-letta-brain): Isolated-inbox MCP bridge connecting Aside Browser to Letta and Are.na taste curation.
+- [shinnamu/discord-agent-mcp](https://github.com/shinnamu/discord-agent-mcp): Lean Discord MCP server for Poke and Aside agents.
 
 ## License
 

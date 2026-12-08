@@ -1,44 +1,44 @@
 # aside-kit
 
-[English README](./README.en.md) · [소개 페이지 (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
+[한국어 README](./README.ko.md) · [Introduction page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
 
 ![aside-kit hero](./assets/github-hero.png)
 
-`aside-kit`는 Aside Browser 중심의 로컬 작업 환경을 위한 무의존성 오픈 부품 묶음입니다. 외부 npm 패키지 없이 Node.js 20 이상과 bash만 사용합니다.
+`aside-kit` is a dependency-free open parts kit for a local working environment centered on the Aside Browser. It uses only Node.js 20 or newer and bash, with no external npm packages.
 
-이 저장소는 Aside 팀이 만들거나 지원하는 공식 패키지가 아닌, 비공식 커뮤니티 키트입니다. Aside 팀과 제휴하거나 보증 관계에 있지 않습니다.
+This repository is an unofficial community kit, not an official package made or endorsed by the Aside team. It is not affiliated with or endorsed by the Aside team.
 
-Aside 이름과 마크는 각 권리자의 소유입니다. MIT 라이선스는 이 저장소의 코드와 문서에만 적용됩니다.
+The Aside name and mark belong to their respective owners. The MIT license applies only to the code and documents in this repository.
 
-밖에 내놓는 제품 이름은 `aside-kit` 하나입니다. `order/`, `pulse/`, `panel/`은 그 안의 세 축입니다.
+The product name facing outward is `aside-kit` alone. `order/`, `pulse/`, and `panel/` are the three axes inside it.
 
-## 왜 만들었나
+## Why it exists
 
-도구는 인간의 확장이고, 졸업할 수 있는 커리큘럼입니다. `aside-kit`은 기술 스펙에서 출발하지 않았습니다. 컴퓨터공학 전공이 아닌 디자이너-엔지니어가 Aside를 매일 쓰며 겪은 결핍에서 출발했습니다. 에이전트가 지금 어떤 상태인지 눈에 보이지 않았고, 밖에 있을 때는 맥을 열 수 없었습니다.
+Tools are extensions of people, and a curriculum you can graduate from. `aside-kit` did not start from a technical spec. It started from the lacks a designer-engineer without a computer science degree felt using Aside every day. There was no way to see what state an agent was in, and no way to open the Mac while away.
 
-그래서 공식 기능을 기다리는 대신 우회하는 도구를 만들었습니다. 브라우저 확장은 상태를 도구 막대의 점으로 드러내고, Slack은 손에 쥐고 지휘하는 화면이 됩니다. 이 부품들은 감춰진 시스템 구조를 사람이 읽을 수 있게 보여 줍니다. 구조가 손에 익으면 부품을 떼어 내고 다음으로 넘어가도 됩니다.
+So instead of waiting for official features, I built tools that route around. The browser extension surfaces state as a dot on the toolbar, and Slack becomes the screen you command from your hand. These parts show the hidden system structure in a form people can read. Once the structure is in your hands, you can detach the parts and move on.
 
-## 세 축: order, pulse, panel
+## Three axes: order, pulse, panel
 
-| 축 | 경계 (무엇을 맡나) | 안에 든 것 |
+| Axis | Boundary (what it owns) | Inside |
 |---|---|---|
-| `order/` | 규칙의 단일 원천: 지시문, 편집 규칙, 실행되는 출력 계약, 선례 | `rules.md`, `output.md`(영·한), `output.mjs`, `output-cases.json`, `precedents/` |
-| `pulse/` | 보이지 않는 로컬 배선: 1비트 계약, 데몬, Native Messaging 호스트, 설치기 | `contract.mjs`와 `contract/`, `daemon/`, `host.mjs`, `install.sh` |
-| `panel/` | 사람이 보는 모든 표면 | `extension/`(브라우저 도구 막대와 팝업), `slack/`(4앱 Slack 관제실) |
+| `order/` | The single source of rules: directives, editorial rules, the executable output contract, and precedents | `rules.md`, `output.md` (en/ko), `output.mjs`, `output-cases.json`, `precedents/` |
+| `pulse/` | Invisible local wiring: the 1-bit contract, the daemon, the Native Messaging host, the installer | `contract.mjs` and `contract/`, `daemon/`, `host.mjs`, `install.sh` |
+| `panel/` | Every human-facing surface | `extension/` (browser toolbar and popup), `slack/` (the 4-app Slack control panel) |
 
-3가지 역할 모델은 그대로입니다. Browser(바깥 원)는 사람과 에이전트가 함께 쓰는 하네스이고 `panel/extension/`과 `pulse/`가 Awake 상태와 실행 여부를 1비트 점으로 표시합니다. Routines(기울어진 타원)는 시간축을 따라 혼자 도는 반복 궤도이고 `panel/slack/`의 `/routines`로 상태를 읽습니다. Agent(가운데 별)는 사람과 직접 주고받는 판단과 대화이고 `panel/slack/`이 번호 선택지 자동 버튼·긴 답글 스레드 분리·스트리밍을 연결합니다.
+The three-role model is unchanged. Browser (outer ring) is the harness people and agents share, and `panel/extension/` plus `pulse/` show the Awake state and whether anything is running as a 1-bit dot. Routines (tilted ellipse) are the repeating orbit that runs on its own along the time axis, read through `/routines` in `panel/slack/`. Agent (center star) is judgment and conversation exchanged directly with the person, and `panel/slack/` connects automatic numbered choice buttons, long answers split into threads, and streaming.
 
-각 축은 독립적으로 사용할 수 있습니다. `panel/slack/`은 OS를 가리지 않는 Slack 관제실 부품이고, `pulse/`와 `panel/extension/`은 macOS와 Aside Browser에서만 동작하는 로컬 상태 부품입니다.
+Each axis works on its own. `panel/slack/` is an OS-agnostic Slack control panel, while `pulse/` and `panel/extension/` are local state parts that run only on macOS with the Aside Browser.
 
-## 선택적 노출: 편집 가이드로서의 라이브러리
+## Selective exposure: the library as an editorial guide
 
-`aside-kit`은 스크립트 묶음이 아니라, 좁게 고른 부품만 밖에 내놓는 무의존성 ESM 라이브러리입니다. `libghostty`나 Apple의 선별된 API처럼 안에 있는 파일을 전부 공개하지 않고, 다듬은 작은 이름 20개만 약속합니다. 이 좁은 `"exports"` 지도가 편집 가이드입니다. 출력 길이, 머리말, 선택지 버튼, 소유자 검사 같은 규칙이 문서에만 있지 않고 실행되는 함수로 들어 있습니다. 나중에 여는 것은 공짜이고 닫는 것은 깨는 변경이므로, 처음에는 좁게 엽니다.
+`aside-kit` is not a bundle of scripts but a dependency-free ESM library that exposes only a narrow selection of parts. Like `libghostty` or Apple's curated APIs, it does not open every file inside; it promises only 20 small polished names. This narrow `"exports"` map is the editorial guide. Rules like output length, the header, choice buttons, and the owner check live not only in documents but in functions that run. Opening later is free and closing is a breaking change, so the start is narrow.
 
-### 공개 exports 지도
+### The public exports map
 
-하위 경로 6개와 `package.json`뿐입니다. 이름 하나를 여는 일은 `tests/public-api.test.mjs`의 이름 스냅샷을 고쳐야 하는, 리뷰되는 변경입니다.
+Only six subpaths plus `package.json`. Opening one name is a reviewed change that has to edit the name snapshot in `tests/public-api.test.mjs`.
 
-| 하위 경로 | 파일 | 내놓는 이름 |
+| Subpath | File | Exported names |
 |---|---|---|
 | `aside-kit/order/output` | `order/output.mjs` | `composeMessage`, `validateOutput`, `parseHeader`, `formatHeader`, `isComposedMessage`, `OUTPUT_LIMITS` |
 | `aside-kit/pulse/contract` | `pulse/contract.mjs` | `validateSignal`, `validateSnapshot`, `isStale`, `PULSE_CONTRACT` |
@@ -46,36 +46,36 @@ Aside 이름과 마크는 각 권리자의 소유입니다. MIT 라이선스는 
 | `aside-kit/panel/slack/gate` | `panel/slack/gate.mjs` | `createGate`, `verifyTrace`, `isValidResponseUrl`, `HaltedError` |
 | `aside-kit/panel/slack/stream` | `panel/slack/stream.mjs` | `streamReply`, `streamPlan`, `setAgentStatus` |
 | `aside-kit/panel/slack/cards` | `panel/slack/cards.mjs` | `createCards` |
-| `aside-kit/package.json` | `package.json` | 메타데이터 |
+| `aside-kit/package.json` | `package.json` | Metadata |
 
-`exports`는 **패키지 이름으로 가져올 때만** 내부 파일을 막습니다. `aside-kit/panel/slack/receiver.mjs` 같은 경로는 `ERR_PACKAGE_PATH_NOT_EXPORTED`로 실패하지만, 저장소를 내려받아 상대 경로로 깊이 가져오는 것까지 막지는 못합니다. 이 패키지는 `private`이라 npm 레지스트리에 올리지 않고, 저장소 안에서는 패키지 자기 참조로, 다른 프로젝트에서는 git 의존성이나 복사로 같은 이름을 씁니다.
+`exports` blocks internal files **for package-name imports only**. A path like `aside-kit/panel/slack/receiver.mjs` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`, but nothing stops a checkout from importing files by relative path. The package is `private` and is not published to npm: inside the repository it uses package self-reference, and other projects use a git dependency or a copy under the same name.
 
-### 열지 않은 것과 그 이유
+### What we did not open, and why
 
-열지 않은 것이 편집 지침입니다. 선례는 `order/precedents/`에 있습니다.
+What stays closed is the editorial guidance. The precedents live in `order/precedents/`.
 
-| 열지 않은 것 | 이유 |
+| Not opened | Why |
 |---|---|
-| 날 `api()`, `GET_METHODS`, `buildApiRequest` | 편집 규칙을 우회하는 길이 됩니다. Slack으로 가는 공개 경로는 `composeMessage`, `renderMessage` 하나뿐입니다. |
-| 여러 번 쓰는 버튼 | 동의는 일회용입니다. 버튼은 `createGate().ask()`가 만든 요청 하나에 묶이고, 한 번 쓰이면 `replayed`로 거절됩니다. |
-| `ALLOW_ANY_USER`, `allowAnyUser`, `isOwner`, `ownerId` | 라이브러리는 환경을 읽지 않습니다. `createGate({ ownerId })`는 인자로 받은 소유자만 통과시킵니다. 환경 변수는 CLI와 수신기 경계의 일이고 실험 전용입니다. |
-| 상태 폴더 경로(`resolveStateDir`) | 경로는 참조 구현의 사정이지 계약이 아닙니다. `stateDir`은 `createGate`에 인자로 넘깁니다. |
-| `MiniWebSocket`, `inspectFrameHeader`, 수신기 전체 | 이름을 열어도 수신기를 시작할 진입점이 없었습니다. 진입점이 생기면 그때 엽니다. 수신기는 `node panel/slack/receiver.mjs`로 실행합니다. |
-| `loadContracts`, 열거 상수 | 로컬 DB 경로와 포트는 참조 데몬의 사정입니다. 계약은 얼린 `PULSE_CONTRACT` 하나로 내놓습니다. |
-| `THREAD_MARKER`, `parseClosing`, `splitThread`, `extractChoices` | 스레드 분리와 선택지 추출은 `validateOutput`의 반환값(`root`, `replies`, `header`, `closing`, `choices`) 하나로 읽습니다. |
-| `autoSplit`, `rootMax` | 450자를 넘으면 실패하고 사람이 `===THREAD===`로 나눕니다. 대신 잘라 주는 기능과 환경 변수로 푸는 한도는 편집 지침과 모순입니다. |
-| `streamStructuredChunks`, `taskUpdateChunk`, `feedbackButtonsBlock`, `buildTableBlock`, `buildLayoutBlock`, `createRegistry` | 생 청크 스트리밍과 카드 내부 부품은 열지 않습니다. 계획 스트리밍은 게이트와 작성된 메시지를 요구하는 `streamPlan` 하나로 갑니다. |
-| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | 멈춤, 기록, 일회용 검사는 `createGate` 한 문 뒤에 있습니다. 멈춤을 푸는 한 줄(`bindKillSwitch`)은 공개할 수 없습니다. |
+| Raw `api()`, `GET_METHODS`, `buildApiRequest` | They would be a way around the editorial rules. The only public path to Slack is `composeMessage` then `renderMessage`. |
+| Reusable buttons | Consent is single-use. A button is bound to one ask made by `createGate().ask()`, and once spent it is refused as `replayed`. |
+| `ALLOW_ANY_USER`, `allowAnyUser`, `isOwner`, `ownerId` | The library does not read the environment. `createGate({ ownerId })` passes only the owner given as an argument. Environment variables are the business of the CLI and receiver boundary, and experimental only. |
+| State directory resolution (`resolveStateDir`) | The path is the reference implementation's affair, not a contract. `stateDir` is passed to `createGate` as an argument. |
+| `MiniWebSocket`, `inspectFrameHeader`, the whole receiver | Opening the names would still leave no entry point to start a receiver. When one exists it can be opened. Run the receiver with `node panel/slack/receiver.mjs`. |
+| `loadContracts`, enum constants | Local DB paths and ports are the reference daemon's affair. The contract is exposed as the single frozen `PULSE_CONTRACT`. |
+| `THREAD_MARKER`, `parseClosing`, `splitThread`, `extractChoices` | Thread splitting and choice extraction are read through the single return value of `validateOutput` (`root`, `replies`, `header`, `closing`, `choices`). |
+| `autoSplit`, `rootMax` | Over 450 characters the post fails and a person splits it with `===THREAD===`. A feature that cuts for you and a limit loosened by environment variable contradict the editorial guidance. |
+| `streamStructuredChunks`, `taskUpdateChunk`, `feedbackButtonsBlock`, `buildTableBlock`, `buildLayoutBlock`, `createRegistry` | Raw chunk streaming and the card internals stay closed. Plan streaming goes through `streamPlan` alone, which requires the gate and a composed message. |
+| `createKillSwitch`, `bindKillSwitch`, `createTraceSink`, `TRACE_GENESIS`, `boundUntrusted` | Halt, trace and single-use checks sit behind the single `createGate` sentence. The one line that would bypass the halt (`bindKillSwitch`) cannot be public. |
 
-### 30초 소비자 확인
+### The 30-second consumer check
 
-`examples/minimal-bot.mjs`는 공개 하위 경로 3개만 import하는 25줄 이하 예제입니다. 네트워크와 토큰 없이 실행됩니다.
+`examples/minimal-bot.mjs` is an example of 25 lines or fewer that imports only three public subpaths. It runs without a network or tokens.
 
 ```bash
 node examples/minimal-bot.mjs
 ```
 
-`createGate`로 문을 열고, `composeMessage`로 규칙에 맞는 글을 만들고, `renderMessage`로 버튼을 달고, `gate.admit`이 소유자 클릭을 받아들이고, 같은 클릭의 재사용과 소유자 아닌 사람의 클릭을 거절하고, `gate.halt` 뒤의 클릭을 막고, 기록이 온전함을 확인합니다.
+It opens a gate with `createGate`, builds a rule-conforming message with `composeMessage`, attaches buttons with `renderMessage`, lets `gate.admit` accept the owner's click, refuse the same click again and a stranger's click, blocks clicks after `gate.halt`, and confirms the trace is intact.
 
 ```text
 owner click: true
@@ -85,28 +85,42 @@ after halt: halted
 trace intact: true
 ```
 
-### gate: 여러 에이전트를 위한 안전 부품, 그리고 정직한 범위
+### gate: a safety part for many agents, and an honest scope
 
-`createGate({ ownerId, stateDir })` 하나가 네 가지를 고정된 순서(소유자, 멈춤, 일회용 선점과 만료, 기록)로 묶습니다. 아래는 코드가 실제로 하는 일과 하지 않는 일입니다.
+One `createGate({ ownerId, stateDir })` binds four things in a fixed order (owner, halt, single-use claim and expiry, trace). Below is what the code actually does and does not do.
 
-- **소유자 검사는 fail-closed입니다.** `ownerId`가 없으면 `createGate`가 던집니다. 소유자가 아닌 사람의 클릭은 `not_owner`로 거절되고 기록됩니다.
-- **일회용 동의는 누르는 시점에 강제됩니다.** 클릭과 글 답장은 같은 선점(`posts/<id>.json`을 `posts/done/`으로 `renameSync`)을 거칩니다. 이 이름 바꾸기는 원자적이라, 클릭과 답장이 겹쳐도 하나만 통과하고 다른 하나는 `replayed`로 거절됩니다. 열린 기록이 없는 클릭(이미 쓰였거나 처음부터 없음)은 `replayed` 또는 `unknown`으로 거절되고 기록됩니다. 기록은 24시간 뒤 `expired`가 됩니다. 순서는 선점, 기록, 전달, 화면 갱신입니다.
-- **글 답장으로 버튼을 거두는 범위는 DM입니다.** manifest가 `message.im`만 구독하므로, 채널에 올린 버튼 글에 글로 답해도 버튼이 자동으로 거두어지지 않습니다(클릭은 여전히 일회용입니다). 채널 글까지 넓히려면 `message.channels` 구독을 직접 추가해야 합니다. 버튼 글이 스레드 답글이어도, 같은 스레드의 열린 요청은 찾아서 거둡니다.
-- **기록은 제자리 수정을 스스로 잡습니다.** `createGate`가 `<stateDir>/trace.jsonl`에 SHA-256 해시 사슬로 이어진 JSONL을 씁니다. 항목을 고치거나 지우거나 순서를 바꾸면 `verifyTrace`가 그 위치를 알려 주고, 해시가 덮지 않는 필드가 붙어도 거부합니다. 여러 프로세스가 같은 파일에 써도 잠금과 디스크 재독으로 사슬이 갈라지지 않고, 쓰다 죽어 마지막 줄만 깨졌다면 조각을 `trace.torn-<시각>`으로 옮기고 `trace.recovered`를 남긴 뒤 계속합니다. Slack 봇, 사용자, 앱 수준 토큰과 `hooks.slack.com/actions|commands/` 경로는 해시 전에 가려지고, 훅 결과에는 본문 대신 `sha256`만 남깁니다.
-- **그러나 로컬 기록만으로는 잘라내기와 전체 재작성을 잡지 못합니다.** 상태 폴더에 쓸 수 있는 쪽(같은 사용자로 도는 에이전트)은 해시를 처음부터 다시 계산할 수 있습니다. 이를 잡으려면 파일 밖에 둔 anchor와 대조해야 합니다. 수신기가 버튼을 닫을 때 Slack의 맥락 줄에 머리 해시 앞 12자를 붙입니다(`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). 그 12자를 `gate.verify({ anchor })`나 `verifyTrace(lines, { anchor })`에 넘기면, 그 항목이 사슬에 아직 있는지 확인합니다. 같은 사용자 권한 아래에서 로컬 기록만으로 변조 불가를 만들 수는 없습니다.
-- **Stop 버튼은 부분이 아니라 전체를 멈춥니다.** `gate.halt`는 `<stateDir>/halted.json`(`{ reason, channel, thread, at }`)을 동기로 쓰고, `AbortSignal`을 중단하고, `onHalt`를 부르고, 그다음 기록합니다(기록이 실패해도 멈춤은 막히지 않습니다). 수신기는 재시작해도 멈춘 채로 뜨고, `panel/slack/cli/slack.mjs`의 `post`와 `edit`, `stream` CLI는 이 파일이 있으면 종료 코드 3으로 끝납니다. 선택 설정 `ON_HALT_CMD`는 `ON_ACTION_CMD`와 같은 모양의 훅으로 에이전트 런타임에 정지를 전달합니다. 재개는 소유자가 `node panel/slack/receiver.mjs resume`을 실행하고 수신기를 다시 시작하는 명시적 행동이고, 기록에 남습니다. 범위는 전역입니다(어느 스레드의 Stop이든 모두 멈춥니다). 같은 사용자 권한이면 파일을 지울 수도 있으므로, 이것은 사고를 막는 안전장치이지 적대적 에이전트를 막는 경계가 아닙니다.
-- **훅 자식 프로세스는 `SLACK_APP_TOKEN`을 물려받지 않습니다.** 봇 토큰만 남습니다.
+- **The owner check is fail-closed.** Without `ownerId`, `createGate` throws. A click by anyone but the owner is refused as `not_owner` and traced.
+- **Single-use consent is enforced at press time.** A click and a typed reply go through the same claim (`renameSync` of `posts/<id>.json` into `posts/done/`). The rename is atomic, so when a click and a reply race, only one gets through and the other is refused as `replayed`. A click with no open record (already spent or never there) is refused as `replayed` or `unknown` and traced. Records become `expired` after 24 hours. The order is claim, trace, dispatch, screen update.
+- **Unbuttoning on a typed reply is scoped to DMs.** The manifest subscribes only to `message.im`, so a typed reply to a button post in a channel does not collect the buttons automatically (clicks are still single-use). To cover channel posts, add a `message.channels` subscription yourself. When a button post was itself a thread reply, a reply in the same thread still finds the open ask.
+- **The trace catches in-place edits by itself.** `createGate` writes JSONL chained with SHA-256 hashes to `<stateDir>/trace.jsonl`. Edit, delete or reorder an entry and `verifyTrace` tells you the position, and it also rejects entries carrying fields the hash does not cover. Several processes writing the same file cannot split the chain, thanks to locking and re-reading from disk; if the writer dies mid-line and only the last line is broken, the fragment is moved aside to `trace.torn-<time>`, a `trace.recovered` entry is left, and writing continues. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are masked before hashing, and hook results keep only a `sha256` instead of the body.
+- **But a local trace alone cannot catch truncation and wholesale rewriting.** Anyone who can write the state directory (an agent running as the same user) can recompute the hashes from scratch. To catch that, compare against an anchor kept outside the file. When the receiver closes a button, it stamps the first 12 characters of the head hash into the Slack context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). Pass those 12 characters to `gate.verify({ anchor })` or `verifyTrace(lines, { anchor })` to confirm the entry is still in the chain. Under the same user's permissions there is no way to make a local-only trace tamper-proof.
+- **The Stop button halts everything, not part of it.** `gate.halt` writes `<stateDir>/halted.json` (`{ reason, channel, thread, at }`) synchronously, aborts the `AbortSignal`, calls `onHalt`, and only then traces (a trace failure cannot keep the halt from happening). A receiver restarts halted, and `post`, `edit` and `stream` in `panel/slack/cli/slack.mjs` exit with code 3 while the file exists. The optional `ON_HALT_CMD` is a hook with the same shape as `ON_ACTION_CMD` that tells the agent runtime to stop. Resuming is an explicit act: the owner runs `node panel/slack/receiver.mjs resume` and restarts the receiver, and it is traced. The scope is global (a Stop in any thread halts everything). Anyone with the same user's permissions can also delete the file, so this is a safety stop against accidents, not a boundary against a hostile agent.
+- **Hook child processes do not inherit `SLACK_APP_TOKEN`.** Only the bot token remains.
 
-## 패키지
+## Surface gallery: Slack control panel & Pulse
 
-| 패키지 | 지원 환경 | 하는 일 | 문서 |
+Every asset below is captured from the live local setup and included in [`assets/`](./assets/).
+
+| Surface | Preview | What it shows |
+|---|---|---|
+| Overview hero | ![aside-kit hero](./assets/github-hero.png) | `order/` output contract, `panel/slack/` buttons, `pulse/` 1-bit status dot, and macOS `NSPanel` |
+| Pulse toolbar dot | ![aside-kit pulse demo](./assets/pulse-demo.gif) | Browser toolbar 1-bit status dot and macOS `NSPanel` popover toggle |
+| Slack Apps home (`/routines`) | ![Slack Routines Home](./assets/slack-apps-home-real.jpg) | Live Pulse awake/power state alongside active and paused routines |
+| Slack thread & gate | ![Slack thread and buttons](./assets/slack-thread.png) | Numbered choice buttons (`Submit` / `Cancel` or `1.` / `2.`) with automatic thread split |
+| Mobile Slack (Light) | ![Mobile Slack Home Light](./assets/slack-home-real.jpg) | iPhone Slack home with `Agent`, `Browser`, and `Routines` apps |
+| Mobile Slack (Dark) | ![Mobile Slack Home Dark](./assets/slack-dark-real.jpg) | Dark-mode mobile control panel with workspace and channel layout |
+| Before 4-app split | ![Before 4-app split](./assets/slack-before-real.jpg) | Earlier single-app Slack home before splitting `Agent`, `Browser`, and `Routines` |
+
+## Packages
+
+| Package | Supported environments | What it does | Docs |
 |---|---|---|---|
-| [`panel/slack/`](./panel/slack/) | macOS, Linux, Windows (WSL / Git Bash) | 4개 Slack 앱 매니페스트와 아이콘, 출력 규격 집행 CLI, 번호 선택지 자동 버튼, Socket Mode 수신기, 스트리밍 응답, `/routines` 카드 | [`panel/slack/README.md`](./panel/slack/README.md) |
-| [`pulse/`](./pulse/) + [`panel/extension/`](./panel/extension/) | macOS + Aside Browser 전용 | 브라우저 도구 막대 상태 점, Awake/Sleep 토글, loopback 데몬과 Native Messaging 호스트 | [`pulse/README.md`](./pulse/README.md) |
+| [`panel/slack/`](./panel/slack/) | macOS, Linux, Windows (WSL / Git Bash) | 4 Slack app manifests and icons, the output-rules enforcement CLI, automatic numbered choice buttons, the Socket Mode receiver, streaming replies, the `/routines` card | [`panel/slack/README.en.md`](./panel/slack/README.en.md) |
+| [`pulse/`](./pulse/) + [`panel/extension/`](./panel/extension/) | macOS + Aside Browser only | Browser toolbar state dot, Awake/Sleep toggle, loopback daemon and Native Messaging host | [`pulse/README.en.md`](./pulse/README.en.md) |
 
-## 1분 검증을 먼저 해 주세요
+## Run the one-minute verification first
 
-Slack 토큰을 만들거나 launchd를 설치하기 전에, 네트워크와 시스템 설정을 바꾸지 않는 검증부터 실행해 주세요.
+Before creating Slack tokens or installing launchd, run the verification that changes neither the network nor system settings.
 
 ```bash
 npm test
@@ -116,18 +130,18 @@ npm run check:syntax
 pulse/install.sh --ext-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --dry-run
 ```
 
-- `npm test`는 출력 규칙(`test:order`), Pulse 데몬과 확장 구조(`test:pulse`), Slack payload 생성과 소유자 검사와 카드(`test:panel`)를 검사합니다. 공개 API(경로별 이름 스냅샷 20개, 비공개 경로 차단, 일회용 선점, 영속 멈춤, hash 사슬)와 `examples/minimal-bot.mjs` 실행, CLI와 라이브러리가 `order/output-cases.json`의 같은 사례에 동의하는지 보는 검사도 함께 합니다(`test:public`).
-- `--dry-run`은 Native Messaging host manifest와 launchd plist를 실제로 쓰지 않고 생성될 내용만 출력합니다.
-- 외부 npm dependency가 없으므로 `npm install` 없이 바로 실행할 수 있습니다.
+- `npm test` checks the output rules (`test:order`), the Pulse daemon and extension structure (`test:pulse`), and Slack payload construction, owner checks and cards (`test:panel`). It also checks the public API (an exact name snapshot of 20 names, blocked internal paths, single-use claims, persistent halt, hash chain), runs `examples/minimal-bot.mjs`, and checks that the CLI and the library agree on every case in `order/output-cases.json` (`test:public`).
+- `--dry-run` prints what the Native Messaging host manifest and the launchd plist would contain without writing them.
+- There are no external npm dependencies, so everything runs without `npm install`.
 
-## 빠른 시작
+## Quick start
 
-### Slack 관제실: `panel/slack/`
+### Slack control panel: `panel/slack/`
 
-1. 먼저 `npm run test:panel`로 로컬 검증을 실행합니다.
-2. Slack 앱 관리 페이지에서 `panel/slack/apps/`의 manifest(`agent.yaml` 등 4개 중 필요한 것)로 앱을 만듭니다.
-3. 워크스페이스에 설치한 뒤 Bot User OAuth Token과 `connections:write` 권한의 App-Level Token을 발급받습니다.
-4. `panel/slack/.env.example`을 `panel/slack/.env`로 복사해 값을 채우고 수신기를 실행합니다.
+1. First run the local verification with `npm run test:panel`.
+2. In the Slack app management page, create an app from a manifest in `panel/slack/apps/` (one of the four, such as `agent.yaml`).
+3. Install it to the workspace and issue a Bot User OAuth Token and an App-Level Token with `connections:write`.
+4. Copy `panel/slack/.env.example` to `panel/slack/.env`, fill in the values, and run the receiver.
 
 ```bash
 cd panel/slack
@@ -136,30 +150,31 @@ set -a; . ./.env; set +a
 node receiver.mjs
 ```
 
-자세한 내용은 [`panel/slack/README.md`](./panel/slack/README.md)와 [`panel/slack/README.en.md`](./panel/slack/README.en.md)를 참고해 주세요.
+See [`panel/slack/README.md`](./panel/slack/README.md) and [`panel/slack/README.en.md`](./panel/slack/README.en.md) for details.
 
-### Aside 상태 표시: `pulse/`와 `panel/extension/`
+### Aside status display: `pulse/` and `panel/extension/`
 
 ![aside-kit pulse demo](./assets/pulse-demo.gif)
 
-1. 먼저 `npm run test:pulse`와 install dry-run을 실행합니다.
-2. Aside Browser 확장 관리 페이지에서 개발자 모드를 켜고 `panel/extension/`을 압축해제된 확장으로 로드합니다.
-3. 생성된 32자리 확장 ID로 Native Messaging 호스트를 등록합니다.
-4. 로컬 데몬을 실행합니다.
+1. First run `npm run test:pulse` and the install dry-run.
+2. In the Aside Browser extension management page, enable developer mode and load `panel/extension/` as an unpacked extension.
+3. Register the Native Messaging host with the generated 32-character extension ID.
+4. Run the local daemon.
 
 ```bash
 cd pulse
-./install.sh --ext-id <32자리_확장_ID>
+./install.sh --ext-id <32-character extension id>
 node daemon/server.mjs
 ```
 
-자세한 내용과 로컬 DB 읽기에 대한 주의사항은 [`pulse/README.md`](./pulse/README.md)와 [`pulse/README.en.md`](./pulse/README.en.md)를 참고해 주세요.
+See [`pulse/README.md`](./pulse/README.md) and [`pulse/README.en.md`](./pulse/README.en.md) for details and caveats about reading the local DB.
 
-## 로드맵
+## Roadmap
 
-- v2.0에서 세 축(`order/`, `pulse/`, `panel/`)으로 다시 정리하고, Python을 없애 `order/output.mjs`를 유일한 규칙 원천으로 만들고, 카드를 항상 켜진 내장 부품(`createCards`)으로 바꾸고, 공개 이름을 20개로 다시 찍었습니다.
-- Letta bridge를 별도 실험 기능으로 연결하는 방안을 검토합니다.
+- v2.0 reorganized the kit into the three axes (`order/`, `pulse/`, `panel/`), removed Python so `order/output.mjs` is the single source of rules, turned cards into always-on built-in parts (`createCards`), and re-stamped the public surface at 20 names.
+- [shinnamu/aside-letta-brain](https://github.com/shinnamu/aside-letta-brain): Isolated-inbox MCP bridge connecting Aside Browser to Letta and Are.na taste curation.
+- [shinnamu/discord-agent-mcp](https://github.com/shinnamu/discord-agent-mcp): Lean Discord MCP server for Poke and Aside agents.
 
-## 라이선스
+## License
 
 [MIT](./LICENSE)
