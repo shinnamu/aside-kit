@@ -2,13 +2,19 @@
 
 [English README](./README.md) · [소개 페이지 (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
 
-![aside-kit hero](./assets/github-hero.png)
+`aside-kit`은 제가 Aside Browser와 함께 쓰는 부품을 모은 저장소입니다.
+
+Node.js 20 이상과 Bash로 실행합니다. 외부 npm 패키지는 필요 없습니다. [Slack 없이 예제 실행하기](#로컬-예제) · [Slack 설정하기](./panel/slack/README.md)
+
+## 왜 만들었나
 
 맥 앞을 떠나면 두 가지가 궁금했습니다. 어떤 일이 제 결정을 기다리고 있을까? 정해둔 일은 제때 실행됐을까?
 
-`aside-kit`은 제가 Aside Browser와 함께 쓰는 부품을 모은 저장소입니다. Slack에서 **Agents**는 에이전트가 보낸 요청을 모으는 결재함이고, **Routines**는 정기 작업의 일정과 실행 기록을 보여줍니다. 요청을 보낸 에이전트의 이름과 아이콘은 카드에 남습니다.
+지금은 Slack에서 **Agents** 결재함을 열어 누가 어떤 결정을 기다리는지 봅니다. **Routines**에서는 정해둔 일이 언제 실행됐는지 봅니다.
 
-Node.js 20 이상과 Bash로 실행합니다. 외부 npm 패키지는 필요 없습니다. [Slack 없이 예제 실행하기](#로컬-예제) · [Slack 설정하기](./panel/slack/README.md)
+도구는 인간의 확장이고, 졸업할 수 있는 커리큘럼입니다. 구조가 손에 익으면 부품을 하나씩 떼어내도 됩니다.
+
+맥 앞을 떠나기 전에는 브라우저 도구 막대의 점 하나를 봤습니다. 맥이 잠들지 않게 설정돼 있는지, 인터넷에 연결돼 있는지 그 점의 색으로 알 수 있었습니다. 그 일을 별도의 macOS 앱에 맡기면서 이 키트에서 부품 두 개가 빠졌습니다. `pulse/`와 `panel/extension/`입니다.
 
 Aside 팀과 제휴하지 않은 비공식 프로젝트입니다. MIT 라이선스는 코드와 문서에만 적용됩니다. Aside 이름과 표장의 권리는 각 소유자에게 있습니다.
 
@@ -31,11 +37,11 @@ Aside 팀과 제휴하지 않은 비공식 프로젝트입니다. MIT 라이선�
 | `panel/` | 사람이 보는 Slack 관제실(`panel/slack/`) | `apps/`(4개 Slack 앱 매니페스트·SVG 아이콘: `agent`, `agents`, `browser`, `routines`), `agents.mjs`, `cli/`, `receiver.mjs`, `render.mjs`, `gate.mjs`, `stream.mjs`, `cards/` |
 | `magpie/` | 옵션 주입형 Magpie 게이트웨이 훅·미들웨어 | `tool-guard.middleware.js`, `skill-read-gate.middleware.js`, `entry-slack-thread/`, `entry-voice/` |
 
-각 축은 독립적으로 사용할 수 있고 외부 npm 의존성 없이 Node.js 20 이상에서 동작합니다. 기존 `pulse/`와 `panel/extension/`에 있던 macOS 깨어있음·1비트 상태 신호 부품은 별도 네이티브 macOS 앱으로 졸업해 `aside-kit`에서 내려놓았습니다.
+각 축은 독립적으로 쓸 수 있습니다.
 
 ## 공개 API
 
-패키지 이름으로 가져올 수 있는 함수와 상수는 16개입니다. 내부 파일의 구조가 바뀌어도 이 목록은 테스트로 확인합니다.
+부품을 바꿀 때 그 부품을 쓰는 쪽까지 고치고 싶지는 않습니다. 그래서 밖으로 내놓는 이름을 적게 골랐습니다. 지금은 16개입니다. 이름 하나를 더하거나 빼려면 테스트에 적어둔 목록도 고쳐야 합니다.
 
 ### 공개 exports 지도
 
@@ -100,7 +106,7 @@ trace intact: true
 
 ## 화면 갤러리: Slack 관제실
 
-Agents 결재함을 추가하기 전의 Slack 화면입니다. 첫 화면의 개요와 아래 다섯 장은 [이미지 폴더](./assets/)에서 볼 수 있습니다.
+[예전 구성도](./assets/github-hero.png)에는 도구 막대의 점과 그 뒤의 두 부품이 남아 있습니다. 아래 다섯 장은 Agents 결재함을 추가하기 전의 Slack 화면입니다.
 
 | 화면 | 미리보기 | 설명 |
 |---|---|---|

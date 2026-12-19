@@ -2,13 +2,19 @@
 
 [한국어 README](./README.ko.md) · [Introduction page (shinnamuext.com/aside-kit)](https://shinnamuext.com/aside-kit/)
 
-![aside-kit hero](./assets/github-hero.png)
-
-I wanted to know two things when I was away from my Mac: which tasks needed a decision, and which ones had already run.
-
-`aside-kit` collects the parts I use with Aside Browser. In Slack, **Agents** puts requests in one approval inbox. Each card shows who sent it. **Routines** shows when scheduled tasks run and what happened last time.
+`aside-kit` collects the parts I use with Aside Browser.
 
 The kit runs on Node.js 20 or newer and Bash, with no external npm packages. [Try the offline example](#offline-example) · [Set up Slack](./panel/slack/README.en.md)
+
+## Why it exists
+
+When I was away from my Mac, I had two questions. What needed my approval? Did the tasks I scheduled run on time?
+
+Now I open the **Agents** inbox in Slack to see who needs a decision and what they’re asking. I open **Routines** to see when each task ran.
+
+A tool is an extension of the person using it. It’s also a curriculum you can graduate from. Once you know the parts by feel, you can take them out one by one.
+
+Before I left my Mac, I used to check a dot on the browser toolbar. Its color told me whether my Mac was set to stay awake and whether it was online. When a separate macOS app took over that job, two parts came out of the kit: `pulse/` and `panel/extension/`.
 
 This is an unofficial project, not affiliated with or endorsed by the Aside team. The MIT license covers the code and documentation only. The Aside name and mark belong to their respective owners.
 
@@ -31,11 +37,11 @@ Start with Agents for decisions and Routines for schedules. Agent and Browser ar
 | `panel/` | Human-facing Slack control panel (`panel/slack/`) | `apps/` (4 Slack app manifests & SVG icons: `agent`, `agents`, `browser`, `routines`), `agents.mjs`, `cli/`, `receiver.mjs`, `render.mjs`, `gate.mjs`, `stream.mjs`, `cards/` |
 | `magpie/` | Option-driven Magpie gateway hooks and middleware | `tool-guard.middleware.js`, `skill-read-gate.middleware.js`, `entry-slack-thread/`, `entry-voice/` |
 
-Each axis works on its own and runs on Node.js 20 or newer with zero external npm dependencies. Local macOS awake and 1-bit status signaling previously kept under `pulse/` and `panel/extension/` have graduated out of `aside-kit` into a dedicated native macOS app.
+Each axis works on its own.
 
 ## Public API
 
-The package exposes 16 functions and constants. A snapshot test checks that list even when the internal files change.
+When I replace a part, I’d rather not rewrite the code that uses it. So I keep the list of public names short. Today there are 16. To add or remove a name, I have to change the list in the test, too.
 
 ### The public exports map
 
@@ -100,7 +106,7 @@ One `createGate({ ownerId, stateDir })` binds four things in a fixed order (owne
 
 ## Surface gallery: Slack control panel
 
-These screenshots show earlier versions of the Slack setup, before the Agents inbox.
+The [old layout](./assets/github-hero.png) shows the toolbar dot and the two parts behind it. The five screenshots below show Slack before the Agents inbox.
 
 | Surface | Preview | What it shows |
 |---|---|---|
