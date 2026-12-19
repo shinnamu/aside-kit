@@ -6,7 +6,24 @@ import { routinesCard } from "./cards/routines.mjs";
 const errorText = (error) => String(error?.message || error || "unknown").split("\n")[0];
 const noopLog = () => {};
 
-export function createCards({ cards = [], gate, api, token, log = noopLog, fetch: fetchFn } = {}) {
+export function createCards({
+  cards = [],
+  gate,
+  api,
+  token,
+  log = noopLog,
+  fetch: fetchFn,
+  locale,
+  timeZone,
+  routinesDbPath,
+  channelMap,
+  describeRoutine,
+  readRoutines,
+  readRoutineById,
+  readRoutineRuns,
+  edgeCmd,
+  readEdges,
+} = {}) {
   if (!gate || typeof gate.isHalted !== "function" || typeof gate.isOwner !== "function") {
     throw new TypeError("createCards: gate with isHalted() and isOwner() is required; card dispatch must fail closed");
   }
@@ -18,6 +35,16 @@ export function createCards({ cards = [], gate, api, token, log = noopLog, fetch
     bot: token,
     log,
     fetch: fetchFn ?? globalThis.fetch,
+    ...(locale !== undefined ? { locale } : {}),
+    ...(timeZone !== undefined ? { timeZone } : {}),
+    ...(routinesDbPath !== undefined ? { routinesDbPath } : {}),
+    ...(channelMap ? { channelMap } : {}),
+    ...(describeRoutine ? { describeRoutine } : {}),
+    ...(readRoutines ? { readRoutines } : {}),
+    ...(readRoutineById ? { readRoutineById } : {}),
+    ...(readRoutineRuns ? { readRoutineRuns } : {}),
+    ...(edgeCmd !== undefined ? { edgeCmd } : {}),
+    ...(readEdges ? { readEdges } : {}),
     ...ctx,
   });
 

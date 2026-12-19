@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { composeMessage } from "../../order/output.mjs";
 import { renderClosed, renderMessage } from "../../panel/slack/render.mjs";
-import { noteFor, selectedNote } from "../../panel/slack/unbutton.mjs";
+import { noteFor, selectedNote, shortChoiceLabel } from "../../panel/slack/unbutton.mjs";
 
 const card = () => composeMessage({ owner: "demo", task: "ship it", body: "Ship it?", choices: ["Apply now", "Test in a copy first"], recommended: 2, reason: "safer", closing: "Waiting on you." });
 const ASK = { id: "0123456789abcdef", expiresAt: 1 };
@@ -51,17 +51,40 @@ test("choice buttons truncate long labels to 75 characters and style the recomme
 });
 
 test("S4: renderClosed is the one closed-state renderer for composed messages and Slack blocks", () => {
-  const closed = renderClosed(card(), "Selected it");
+  const sameCard = card();
+  const closed = renderClosed(sameCard, "Selected it");
+  assert.equal(closed[0].type, "markdown");
+  assert.equal(closed[0].text, renderMessage(sameCard).blocks[0].text.replace(/\n\nWaiting on you\.$/, ""));
+  assert.equal(closed[0].text.includes("Waiting on you."), false);
   assert.deepEqual(closed.map((block) => block.type), ["markdown", "context"]);
   assert.equal(closed.some((block) => block.type === "actions"), false);
 
   const fromSlack = renderClosed([
-    { type: "markdown", text: "body" },
+    { type: "markdown", text: "body\n\nWaiting on Namu." },
     { type: "actions", block_id: "choices:0123456789abcdef", elements: [] },
     { type: "context", block_id: "mention", elements: [] },
   ], "note");
   assert.deepEqual(fromSlack.map((block) => block.type), ["markdown", "context"]);
+  assert.equal(fromSlack[0].text, "body");
   assert.equal(fromSlack.some((block) => block.block_id === "mention"), false);
+
+  const fromRichText = renderClosed([
+    {
+      type: "rich_text",
+      elements: [
+        {
+          type: "rich_text_section",
+          elements: [
+            { type: "text", text: "숨김 예측 맞힘: 36개 중 29.5개" },
+            { type: "text", text: "\n\n" },
+            { type: "text", text: "Waiting on Namu." },
+          ],
+        },
+      ],
+    },
+    { type: "actions", block_id: "choices:0123456789abcdef", elements: [] },
+  ], 'Selected "짧은 질문" · 22:36');
+  assert.deepEqual(fromRichText[0].elements[0].elements, [{ type: "text", text: "숨김 예측 맞힘: 36개 중 29.5개" }]);
   assert.throws(() => renderClosed("a string", "note"), TypeError);
   assert.throws(() => renderClosed({ blocks: [] }, "note"), TypeError);
 });
@@ -73,12 +96,14 @@ test("B6 nit 2: renderClosed escapes & < > in the note so mrkdwn cannot be injec
   assert.equal(plain.at(-1).elements[0].text, "a&amp;b&lt;c&gt;d");
 });
 
-test("closed notes carry the 12 character trace anchor when given one", () => {
+test("closed notes use canonical dot format, shorten colon labels, and carry trace anchor when given one", () => {
   const when = new Date(2026, 0, 2, 3, 4);
-  assert.equal(noteFor("", when), "Replied in text at 03:04");
-  assert.equal(noteFor("do it", when, "3fa9c1d2e4b7"), 'Replied in text "do it" at 03:04 · trace 3fa9c1d2e4b7');
-  assert.equal(selectedNote("1. Apply", when, "3fa9c1d2e4b7"), 'Selected "1. Apply" at 03:04 · trace 3fa9c1d2e4b7');
-  assert.equal(selectedNote("1. Apply", when), 'Selected "1. Apply" at 03:04');
+  assert.equal(noteFor("", when), "Replied · 03:04");
+  assert.equal(noteFor("do it", when, "3fa9c1d2e4b7"), 'Replied "do it" · 03:04 · trace 3fa9c1d2e4b7');
+  assert.equal(selectedNote("1. Apply", when, "3fa9c1d2e4b7"), 'Selected "Apply" · 03:04 · trace 3fa9c1d2e4b7');
+  assert.equal(selectedNote("1. **짧은 질문 2~3개 먼저**: 계기·소개·거리감을 끌어낸 뒤 초안 작성", when), 'Selected "짧은 질문 2~3개 먼저" · 03:04');
+  assert.equal(shortChoiceLabel("1. 14:30에 발주하기"), "14:30에 발주하기");
+  assert.equal(shortChoiceLabel("1. https://example.com 열기"), "https://example.com 열기");
 });
 
 test("F3: choice buttons and closed notes truncate by Unicode code points without splitting surrogate pairs", () => {
@@ -99,4 +124,9 @@ test("F3: choice buttons and closed notes truncate by Unicode code points withou
 
   assert.equal(selectedNote(`${"a".repeat(59)}🚀z`, new Date(2026, 0, 2, 3, 4)).isWellFormed(), true);
   assert.equal(noteFor(`${"a".repeat(39)}🚀z`, new Date(2026, 0, 2, 3, 4)).isWellFormed(), true);
+
+  const shortAstral = composeMessage({ owner: "demo", task: "btn", body: "Pick.", choices: ["🚀 ship it", "steady"], recommended: 1, closing: "Waiting on you." });
+  const element = renderMessage(shortAstral).blocks[1].elements[0];
+  assert.equal(element.text.text, "1. 🚀 ship it");
+  assert.equal(element.value, "1. 🚀 ship it");
 });

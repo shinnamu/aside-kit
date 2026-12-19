@@ -96,9 +96,9 @@ function parseSimpleYaml(text) {
   return root;
 }
 
-const APPS = ["agent", "browser", "routines", "pulse"];
+const APPS = ["agent", "browser", "routines"];
 
-test("all 4 app icons exist as 240x240 monochrome SVGs", () => {
+test("all 3 app icons exist as 240x240 monochrome SVGs", () => {
   for (const app of APPS) {
     const iconPath = path.join(iconsDir, `${app}.svg`);
     assert.ok(existsSync(iconPath), `Missing icon: panel/slack/apps/${app}.svg`);
@@ -109,7 +109,7 @@ test("all 4 app icons exist as 240x240 monochrome SVGs", () => {
   }
 });
 
-test("all 4 split manifests exist, parse structurally, and contain no private leaks", () => {
+test("all 3 split manifests exist, parse structurally, and contain no private leaks", () => {
   const forbidden = [
     "xoxb" + "-",
     "xapp" + "-",
@@ -143,11 +143,10 @@ test("all 4 split manifests exist, parse structurally, and contain no private le
   }
 });
 
-test("role-specific manifest contracts match 4-app split", () => {
+test("role-specific manifest contracts match 3-app split", () => {
   const agent = parseSimpleYaml(readFileSync(path.join(manifestsDir, "agent.yaml"), "utf8"));
   const browser = parseSimpleYaml(readFileSync(path.join(manifestsDir, "browser.yaml"), "utf8"));
   const routines = parseSimpleYaml(readFileSync(path.join(manifestsDir, "routines.yaml"), "utf8"));
-  const pulse = parseSimpleYaml(readFileSync(path.join(manifestsDir, "pulse.yaml"), "utf8"));
 
   for (const [name, doc] of [["agent", agent], ["browser", browser]]) {
     assert.ok(doc.features?.agent_view, `${name} must configure agent_view`);
@@ -164,11 +163,40 @@ test("role-specific manifest contracts match 4-app split", () => {
   assert.ok(routines.oauth_config.scopes.bot.includes("commands"));
   assert.ok(routines.settings.event_subscriptions.bot_events.includes("app_home_opened"));
   assert.ok(routines.features.slash_commands.some((cmd) => cmd.command === "/routines"));
+});
 
-  assert.equal(pulse.features.app_home.home_tab_enabled, true);
-  assert.equal(pulse.features.app_home.messages_tab_enabled, false);
-  assert.ok(pulse.settings.event_subscriptions.bot_events.includes("app_home_opened"));
-  assert.ok(!pulse.settings.event_subscriptions.bot_events.includes("message.im"));
-  assert.ok(!pulse.oauth_config.scopes.bot.includes("im:history"));
-  assert.ok(!pulse.oauth_config.scopes.bot.includes("assistant:write"));
+test("agents manifest and icon exist with valid YAML, scopes, interactivity, and no private leaks", () => {
+  const iconPath = path.join(iconsDir, "agents.svg");
+  assert.ok(existsSync(iconPath), "Missing icon: panel/slack/apps/agents.svg");
+  const svg = readFileSync(iconPath, "utf8");
+  assert.ok(svg.includes('viewBox="0 0 240 240"'), "agents.svg must use 240x240 viewBox");
+  assert.ok(svg.includes("#FFFFFF"), "agents.svg must use #FFFFFF background");
+  assert.ok(svg.includes("#090B0C"), "agents.svg must use #090B0C ink");
+
+  const manifestPath = path.join(manifestsDir, "agents.yaml");
+  assert.ok(existsSync(manifestPath), "Missing manifest: panel/slack/apps/agents.yaml");
+  const raw = readFileSync(manifestPath, "utf8");
+  const forbidden = ["xoxb" + "-", "xapp" + "-", "ts" + ".net", "/" + "Users" + "/"];
+  for (const needle of forbidden) {
+    assert.ok(!raw.includes(needle), "agents.yaml must not contain private token/path");
+  }
+  assert.ok(!/\b[CDUA]0[A-Z0-9]{8,10}\b/.test(raw), "agents.yaml must not contain real Slack IDs");
+  assert.ok(!raw.includes("\u2014"), "agents.yaml must not use em dashes");
+
+  const doc = parseSimpleYaml(raw);
+  assert.equal(doc._metadata?.major_version, 2);
+  assert.equal(doc._metadata?.minor_version, 1);
+  assert.equal(doc.display_information?.name, "aside-agents");
+  assert.equal(doc.display_information?.background_color, "#090B0C");
+  assert.equal(doc.features?.app_home?.home_tab_enabled, false);
+  assert.equal(doc.features?.app_home?.messages_tab_enabled, true);
+  assert.equal(doc.features?.app_home?.messages_tab_read_only_enabled, true);
+  assert.equal(doc.features?.bot_user?.display_name, "Agents");
+  assert.equal(doc.features?.bot_user?.always_online, true);
+  assert.ok(doc.oauth_config?.scopes?.bot?.includes("chat:write"));
+  assert.ok(doc.oauth_config?.scopes?.bot?.includes("chat:write.customize"));
+  assert.equal(doc.settings?.interactivity?.is_enabled, true);
+  assert.equal(doc.settings?.socket_mode_enabled, true);
+  assert.equal(doc.settings?.org_deploy_enabled, false);
+  assert.equal(doc.settings?.token_rotation_enabled, false);
 });

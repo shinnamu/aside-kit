@@ -1,6 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readdirSync, rmSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -17,20 +19,34 @@ function walk(dir) {
 }
 walk(root);
 
-const failures = [];
-function run(command, args, label) {
-  const result = spawnSync(command, args, { cwd: root, encoding: "utf8" });
-  if (result.status !== 0) {
-    failures.push(`${label}: ${result.stderr || result.stdout || result.error?.message || "failed"}`.trim());
-  }
+const check = promisify(execFile);
+const jobs = [];
+function enqueue(command, args, label) {
+  jobs.push({ command, args, label });
 }
 
 for (const file of files) {
   const relative = path.relative(root, file);
-  if (/\.(mjs|js)$/.test(file)) run(process.execPath, ["--check", file], `node --check ${relative}`);
-  else if (/\.sh$/.test(file)) run("bash", ["-n", file], `bash -n ${relative}`);
-  else if (/\.py$/.test(file)) run("python3", ["-m", "py_compile", file], `python3 -m py_compile ${relative}`);
+  if (/\.(mjs|js)$/.test(file)) enqueue(process.execPath, ["--check", file], `node --check ${relative}`);
+  else if (/\.sh$/.test(file)) enqueue("bash", ["-n", file], `bash -n ${relative}`);
+  else if (/\.py$/.test(file)) enqueue("python3", ["-m", "py_compile", file], `python3 -m py_compile ${relative}`);
 }
+
+let next = 0;
+const errors = [];
+async function worker() {
+  while (next < jobs.length) {
+    const index = next++;
+    const { command, args, label } = jobs[index];
+    try {
+      await check(command, args, { cwd: root, encoding: "utf8" });
+    } catch (error) {
+      errors[index] = `${label}: ${error.stderr || error.stdout || error.message || "failed"}`.trim();
+    }
+  }
+}
+await Promise.all(Array.from({ length: Math.min(8, availableParallelism(), jobs.length) }, worker));
+const failures = errors.filter(Boolean);
 
 for (const entry of readdirSync(root, { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;

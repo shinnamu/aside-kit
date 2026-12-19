@@ -1,3 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec node "$(dirname "$0")/slack.mjs" post "$@"
+RUNTIME="${ASIDE_KIT_RUNTIME:-$(command -v node || command -v bun || true)}"
+if [[ -z "$RUNTIME" ]]; then
+  echo "post.sh: node or bun is required" >&2
+  exit 127
+fi
+exec "$RUNTIME" "$(dirname "$0")/slack.mjs" post "$@"

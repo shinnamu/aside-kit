@@ -8,6 +8,10 @@ import { resolveStateDir } from "../state-dir.mjs";
 import { saveAsk } from "../asks.mjs";
 import { streamReply } from "../stream.mjs";
 import { stdinChunks } from "../api.mjs";
+import { sanitizeSlackMarkdown } from "../sanitize.mjs";
+import { validateExtraBlocks } from "../cards/table.mjs";
+import { resolveAgentIdentity } from "../agents.mjs";
+import { shortChoiceLabel } from "../unbutton.mjs";
 
 const ASK_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REPLIES = 5;
@@ -15,26 +19,36 @@ const MAX_REPLIES = 5;
 const POST_USAGE = `usage: post.sh [--dry-run] <channel> [thread_ts] < body.md
 
 Environment:
-  SLACK_BOT_TOKEN       required unless --dry-run
-  SLACK_OWNER_ID        required only when MENTION is set
-  MENTION               mention reason for a root post
-  REQUIRE_HEADER=1      require the line-1 **owner / task** header on root posts
-  REQUIRE_CLOSING=1     require a lone closing line: All set. | Handed off. | Waiting on <target>.
-  ON_POST_CMD           optional hook receiving JSON on stdin after a successful post
-  (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
-  SLACK_SAVE_TODO_CMD   optional hook for successful root posts with MENTION
+  SLACK_BOT_TOKEN                required unless --dry-run
+  SLACK_OWNER_ID                 required only when MENTION is set
+  MENTION                        mention reason for a root post
+  REQUIRE_HEADER=1               require the line-1 **owner / task** header on root posts
+  REQUIRE_CLOSING=1              require a lone closing line: All set. | Handed off. | Waiting on <target>.
+  SLACK_BUTTONS                  optional standalone action buttons ("*Run,Hold" or JSON array; max 5)
+  SLACK_AGENT                    optional agent key resolved via SLACK_AGENTS_CONFIG or <state dir>/agents.json
+  SLACK_AGENTS_CONFIG            optional path to agent identity registry JSON
+  SLACK_EXTRA_BLOCKS_JSON        optional JSON array of extra Block Kit blocks for root or direct thread reply
+  SLACK_EXTRA_BLOCKS_FILE        optional path to JSON file of extra Block Kit blocks for root or direct thread reply
+  SLACK_THREAD_EXTRA_BLOCKS_JSON optional JSON array of extra Block Kit blocks for the first ===THREAD=== reply
+  SLACK_THREAD_EXTRA_BLOCKS_FILE optional path to JSON file of extra Block Kit blocks for the first ===THREAD=== reply
+  ON_POST_CMD                    optional hook receiving JSON on stdin after a successful post
+  (exit 3)                       nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
+  SLACK_SAVE_TODO_CMD            optional hook for successful root posts with MENTION
 `;
 
 const EDIT_USAGE = `usage: edit.sh [--dry-run] <channel> <ts> < body.md
 
 Environment:
-  SLACK_BOT_TOKEN       required unless --dry-run
-  SLACK_OWNER_ID        required only when MENTION is set
-  MENTION               mention reason
-  REQUIRE_HEADER=1      require the line-1 **owner / task** header
-  REQUIRE_CLOSING=1     require a lone closing line: All set. | Handed off. | Waiting on <target>.
-  (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
-  ON_EDIT_CMD           optional hook receiving JSON on stdin after a successful edit
+  SLACK_BOT_TOKEN                required unless --dry-run
+  SLACK_OWNER_ID                 required only when MENTION is set
+  MENTION                        mention reason
+  REQUIRE_HEADER=1               require the line-1 **owner / task** header
+  REQUIRE_CLOSING=1              require a lone closing line: All set. | Handed off. | Waiting on <target>.
+  SLACK_BUTTONS                  optional standalone action buttons ("*Run,Hold" or JSON array; max 5)
+  SLACK_EXTRA_BLOCKS_JSON        optional JSON array of extra Block Kit blocks
+  SLACK_EXTRA_BLOCKS_FILE        optional path to JSON file of extra Block Kit blocks
+  (exit 3)                       nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
+  ON_EDIT_CMD                    optional hook receiving JSON on stdin after a successful edit
 `;
 
 const STREAM_USAGE = `usage: slack.mjs stream <channel> <thread_ts> < body.md
@@ -46,7 +60,14 @@ Environment:
   (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
 `;
 
-const GENERAL_USAGE = `usage: slack.mjs <post|edit|stream|state-dir> [arguments]
+const REACT_USAGE = `usage: slack.mjs react [--remove] <channel> <ts> <emoji>
+
+Environment:
+  SLACK_BOT_TOKEN       required
+  (exit 3)              nothing is sent while <state dir>/halted.json exists (the Stop button was pressed)
+`;
+
+const GENERAL_USAGE = `usage: slack.mjs <post|edit|stream|react|state-dir> [arguments]
 
 Use cli/post.sh or cli/edit.sh for the public CLI.
 `;
@@ -92,39 +113,142 @@ function validateOrFail(tool, text, { requireHeader, requireClosing }) {
   return report;
 }
 
+function buildChoiceButton(number, label, primary, value = label) {
+  const displayChars = [...label];
+  const valueChars = [...value];
+  const button = {
+    type: "button",
+    action_id: `choice_${number}`,
+    text: { type: "plain_text", text: displayChars.length <= 75 ? label : `${displayChars.slice(0, 74).join("")}…` },
+    value: valueChars.slice(0, 2000).join(""),
+  };
+  if (primary) button.style = "primary";
+  return button;
+}
+
 function buttonsBlock(text, tool) {
   const report = validateOutput(text, { requireHeader: false, requireClosing: false, maxRoot: Infinity });
   const found = report.choices;
   if (!found) return null;
   const elements = found.choices.map(({ number, label }) => {
-    const chars = [...label];
-    const button = {
-      type: "button",
-      action_id: `choice_${number}`,
-      text: { type: "plain_text", text: chars.length <= 75 ? label : `${chars.slice(0, 74).join("")}…` },
-      value: [...label].slice(0, 2000).join(""),
-    };
-    if (number === found.recommended) button.style = "primary";
-    return button;
+    const clean = String(label ?? "").replace(/^\d+\.\s+/, "").replace(/\*\*/g, "").trim() || label;
+    const display = shortChoiceLabel(clean) || clean;
+    return buildChoiceButton(number, display, number === found.recommended, clean);
   });
   return { type: "actions", block_id: "choices", elements };
 }
 
-function buildPayload(channel, thread, text, isRoot, tool, env) {
-  if (!text) fail(tool, "message body is empty");
-  const blocks = [{ type: "markdown", text }];
-  const actionBlock = buttonsBlock(text, tool);
-  const mentionReason = isRoot ? (env.MENTION || "").trim() : "";
+function parseExplicitButtonItem(item, tool) {
+  if (typeof item === "string") {
+    const trimmed = item.trim();
+    const primary = trimmed.startsWith("*");
+    const label = (primary ? trimmed.slice(1) : trimmed).trim();
+    if (!label) fail(tool, "SLACK_BUTTONS cannot contain empty button labels");
+    return { label, primary };
+  }
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    if (typeof item.label !== "string") fail(tool, "SLACK_BUTTONS object items must have a string label");
+    const label = item.label.trim();
+    if (!label) fail(tool, "SLACK_BUTTONS cannot contain empty button labels");
+    return { label, primary: item.primary === true };
+  }
+  fail(tool, "SLACK_BUTTONS items must be strings or { label, primary } objects");
+}
+
+function explicitButtonsBlock(raw, tool) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) fail(tool, "SLACK_BUTTONS must contain 1 to 5 button labels");
+  let items;
+  if (trimmed.startsWith("[")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      fail(tool, `invalid SLACK_BUTTONS JSON: ${error?.message || error}`);
+    }
+    if (!Array.isArray(parsed)) fail(tool, "SLACK_BUTTONS JSON must be an array");
+    items = parsed.map((item) => parseExplicitButtonItem(item, tool));
+  } else {
+    items = trimmed.split(",").map((part) => parseExplicitButtonItem(part, tool));
+  }
+  if (items.length === 0) fail(tool, "SLACK_BUTTONS must contain 1 to 5 buttons");
+  if (items.length > 5) fail(tool, "SLACK_BUTTONS supports at most 5 buttons");
+  const elements = items.map(({ label, primary }, index) => buildChoiceButton(index + 1, label, primary));
+  return { type: "actions", block_id: "choices", elements };
+}
+
+function parseExtraBlocks(env, tool, { jsonKey = "SLACK_EXTRA_BLOCKS_JSON", fileKey = "SLACK_EXTRA_BLOCKS_FILE" } = {}) {
+  const raw = (env[jsonKey] || "").trim();
+  const filePath = (env[fileKey] || "").trim();
+  if (!raw && !filePath) return [];
+  let parsed;
+  try {
+    const source = raw || readFileSync(filePath, "utf8");
+    parsed = JSON.parse(source);
+  } catch (error) {
+    fail(tool, `invalid extra blocks JSON (${raw ? jsonKey : fileKey}): ${error?.message || error}`);
+  }
+  try {
+    return validateExtraBlocks(parsed);
+  } catch (error) {
+    fail(tool, error?.message || String(error));
+  }
+}
+
+function buildPayload(channel, thread, text, isRoot, tool, env, extraBlocks = [], options = {}) {
+  const { allowExplicitButtons = true, allowAgentIdentity = true } = options;
+  const sanitized = sanitizeSlackMarkdown(text);
+  if (!sanitized) fail(tool, "message body is empty");
+  const blocks = [{ type: "markdown", text: sanitized }];
+  if (extraBlocks.length) {
+    blocks.push(...extraBlocks);
+  }
+  let actionBlock = null;
+  if (env.SLACK_POST_NO_BUTTONS !== "1") {
+    if (allowExplicitButtons && (env.SLACK_BUTTONS || "").trim()) {
+      actionBlock = explicitButtonsBlock(env.SLACK_BUTTONS, tool);
+    } else {
+      actionBlock = buttonsBlock(sanitized, tool);
+    }
+  }
   const owner = (env.SLACK_OWNER_ID || "").trim();
-  if (mentionReason && !owner) fail(tool, "SLACK_OWNER_ID is required when MENTION is set");
+  const explicitMention = isRoot ? (env.MENTION || "").trim() : "";
+  const autoMention =
+    isRoot &&
+    !explicitMention &&
+    actionBlock &&
+    owner &&
+    env.SLACK_AUTO_MENTION_CHOICES === "1" &&
+    env.SLACK_POST_NO_MENTION !== "1"
+      ? "Pick an option"
+      : "";
+  const mentionReason = explicitMention || autoMention;
+  if (explicitMention && !owner) fail(tool, "SLACK_OWNER_ID is required when MENTION is set");
   if (actionBlock) blocks.push(actionBlock);
   const mention = mentionReason ? `<@${owner}>` : "";
   if (mention) {
     blocks.push({ type: "context", block_id: "mention", elements: [{ type: "mrkdwn", text: `${mention} ${mentionReason}` }] });
   }
-  const payload = { channel, text: (mention ? `${mention} ` : "") + text, blocks };
+  const payload = { channel, text: (mention ? `${mention} ` : "") + sanitized, blocks };
   if (thread) payload.thread_ts = thread;
-  return { payload, text };
+  let agentIdentity = null;
+  if (allowAgentIdentity && (env.SLACK_AGENT || "").trim()) {
+    try {
+      agentIdentity = resolveAgentIdentity(env, resolveStateDir(env));
+    } catch (error) {
+      fail(tool, error?.message || String(error));
+    }
+  }
+  const explicitUsername = (env.SLACK_USERNAME || "").trim();
+  const explicitIconUrl = (env.SLACK_ICON_URL || "").trim();
+  const explicitIconEmoji = (env.SLACK_ICON_EMOJI || "").trim();
+  const username = explicitUsername || agentIdentity?.username || "";
+  const iconUrl = explicitIconUrl || (explicitIconEmoji ? "" : agentIdentity?.iconUrl || "");
+  const iconEmoji = explicitIconEmoji || agentIdentity?.iconEmoji || "";
+  if (username) payload.username = username;
+  if (iconUrl) payload.icon_url = iconUrl;
+  else if (iconEmoji) payload.icon_emoji = iconEmoji;
+  return { payload, text: sanitized };
 }
 
 function tagAsk(payload) {
@@ -209,10 +333,29 @@ async function postCommand(argv) {
   const parts = thread ? [recombined] : [whole.root, ...whole.replies];
   if (!thread && parts.length - 1 > MAX_REPLIES) fail(tool, `a thread post can contain at most ${MAX_REPLIES} replies`);
 
-  const rootBuilt = buildPayload(channel, thread || "", parts[0], !thread, tool, env);
+  const primaryExtraBlocks = parseExtraBlocks(env, tool);
+  const threadExtraBlocks = parseExtraBlocks(env, tool, {
+    jsonKey: "SLACK_THREAD_EXTRA_BLOCKS_JSON",
+    fileKey: "SLACK_THREAD_EXTRA_BLOCKS_FILE",
+  });
+  if (threadExtraBlocks.length && (thread || parts.length < 2)) {
+    fail(tool, "SLACK_THREAD_EXTRA_BLOCKS_* requires a root post with at least one ===THREAD=== reply");
+  }
+
+  const rootBuilt = buildPayload(channel, thread || "", parts[0], !thread, tool, env, primaryExtraBlocks, {
+    allowExplicitButtons: true,
+    allowAgentIdentity: true,
+  });
   const rootPayload = rootBuilt.payload;
   const rootText = rootBuilt.text;
-  const replyBuilt = thread ? [] : parts.slice(1).map((part) => buildPayload(channel, "__ROOT_TS__", part, false, tool, env));
+  const replyBuilt = thread
+    ? []
+    : parts.slice(1).map((part, index) =>
+        buildPayload(channel, "__ROOT_TS__", part, false, tool, env, index === 0 ? threadExtraBlocks : [], {
+          allowExplicitButtons: false,
+          allowAgentIdentity: true,
+        }),
+      );
   const replies = replyBuilt.map((built) => built.payload);
   const replyTexts = replyBuilt.map((built) => built.text);
 
@@ -250,12 +393,13 @@ async function postCommand(argv) {
     if (rootAsk) {
       saveAsk(resolveStateDir(), { v: 1, id: rootAsk, channel: rootResponse.channel, ts: rootResponse.ts, thread_ts: thread || rootResponse.ts, createdAt: Date.now(), expiresAt: Date.now() + ASK_TTL_MS, text: rootText });
     }
-    const hookDetail = { kind: "post", payload: rootPayload, root_body: rootText, response: rootResponse, mention: Boolean((env.MENTION || "").trim()) };
+    const hasMention = Boolean((env.MENTION || "").trim()) || (rootPayload.blocks || []).some((block) => block?.block_id === "mention");
+    const hookDetail = { kind: "post", payload: rootPayload, root_body: rootText, response: rootResponse, mention: hasMention };
     if (hookDetail.mention) {
       hookDetail.todo = { item_id: rootResponse.channel, item_type: "message", ts: rootResponse.ts, todo_state: "to_do", date_due: Math.floor(Date.now() / 1000) };
     }
     runHook(env.ON_POST_CMD || "", hookDetail);
-    if (hookDetail.mention && !thread) runHook(env.SLACK_SAVE_TODO_CMD || "", hookDetail);
+    if (hookDetail.mention && !thread && env.SLACK_POST_SKIP_TODO !== "1") runHook(env.SLACK_SAVE_TODO_CMD || "", hookDetail);
   }
 
   process.stdout.write(JSON.stringify(rootResponse));
@@ -272,7 +416,11 @@ async function editCommand(argv) {
   const env = process.env;
   const whole = validateOrFail(tool, rawBody, { requireHeader: env.REQUIRE_HEADER === "1", requireClosing: env.REQUIRE_CLOSING === "1" });
   const recombined = [whole.root, ...whole.replies].join("\n\n===THREAD===\n\n");
-  const { payload, text } = buildPayload(channel, "", recombined, true, tool, env);
+  const extraBlocks = parseExtraBlocks(env, tool);
+  const { payload, text } = buildPayload(channel, "", recombined, true, tool, env, extraBlocks, {
+    allowExplicitButtons: true,
+    allowAgentIdentity: false,
+  });
   payload.ts = ts;
   const ask = tagAsk(payload);
 
@@ -291,7 +439,8 @@ async function editCommand(argv) {
     if (ask) {
       saveAsk(resolveStateDir(), { v: 1, id: ask, channel, ts, thread_ts: previousThread || ts, createdAt: Date.now(), expiresAt: Date.now() + ASK_TTL_MS, text });
     }
-    runHook(env.ON_EDIT_CMD || "", { kind: "edit", payload, response, mention: Boolean((env.MENTION || "").trim()) });
+    const hasMention = Boolean((env.MENTION || "").trim()) || (payload.blocks || []).some((block) => block?.block_id === "mention");
+    runHook(env.ON_EDIT_CMD || "", { kind: "edit", payload, response, mention: hasMention });
   }
 
   process.stdout.write(JSON.stringify(response));
@@ -331,6 +480,39 @@ async function streamCommand(argv) {
   }
 }
 
+async function reactCommand(argv, env = process.env) {
+  const tool = "slack-react";
+  let remove = false;
+  const positional = [];
+  for (const arg of argv) {
+    if (arg === "--help" || arg === "-h") {
+      process.stdout.write(REACT_USAGE);
+      return 0;
+    }
+    if (arg === "--remove" && positional.length === 0) {
+      remove = true;
+      continue;
+    }
+    if (arg.startsWith("--")) fail(tool, `unknown option: ${arg}`);
+    positional.push(arg);
+  }
+  if (positional.length !== 3) {
+    process.stderr.write(REACT_USAGE);
+    return 2;
+  }
+  exitIfHalted(tool);
+  const token = (env.SLACK_BOT_TOKEN || "").trim();
+  if (!token) fail(tool, "SLACK_BOT_TOKEN is required");
+  const [channel, timestamp, rawEmoji] = positional;
+  const name = String(rawEmoji || "").replace(/^:|:$/g, "").trim();
+  if (!name) fail(tool, "emoji name is required");
+  const method = remove ? "reactions.remove" : "reactions.add";
+  const response = await requestJson(method, token, { channel, timestamp, name });
+  process.stdout.write(JSON.stringify(response));
+  process.stdout.write("\n");
+  return response.ok ? 0 : 1;
+}
+
 async function main(argv) {
   if (!argv.length || ["--help", "-h", "help"].includes(argv[0])) {
     process.stdout.write(GENERAL_USAGE);
@@ -340,6 +522,7 @@ async function main(argv) {
   if (command === "post") return postCommand(rest);
   if (command === "edit") return editCommand(rest);
   if (command === "stream") return streamCommand(rest);
+  if (command === "react") return reactCommand(rest);
   if (command === "state-dir") {
     if (rest.length) {
       process.stderr.write("usage: slack.mjs state-dir\n");

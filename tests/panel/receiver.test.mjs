@@ -5,7 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { EVENT_ROUTES, EVENT_SUBSCRIPTIONS, api, autoUnbuttonOnReply, createReceiverGate, dispatchActionEvent, hookEnv, markProcessing, onAgentSessionStopped, onBlockActions, onDirectMessage, onSlashCommand, onViewSubmission, runActionHook, runHaltHook } from "../../panel/slack/receiver.mjs";
+import { EVENT_ROUTES, EVENT_SUBSCRIPTIONS, api, autoUnbuttonOnReply, buildMentionPrompt, buildReactionPrompt, buildThreadPrompt, createReceiverGate, dispatchActionEvent, hookEnv, markProcessing, onAgentSessionStopped, onAppMention, onBlockActions, onDirectMessage, onReactionAdded, onSlashCommand, onViewSubmission, runActionHook, runHaltHook, stripBotMention } from "../../panel/slack/receiver.mjs";
+import { getThreadRecord, isTrackedThread, touchThread } from "../../panel/slack/threads.mjs";
 import { GET_METHODS } from "../../panel/slack/api.mjs";
 import { createGate } from "../../panel/slack/gate.mjs";
 import { sha256 } from "../../panel/slack/trace.mjs";
@@ -63,24 +64,31 @@ test("the receiver shares the GET-aware transport and no longer calls reactions.
   assert.equal(source.includes("reactions.add"), false);
 });
 
-test("autoUnbuttonOnReply spends the ask, strips the buttons and stamps the trace anchor", async () => {
+test("autoUnbuttonOnReply spends the ask, strips the buttons and Waiting line, and hides trace anchor by default", async () => {
   const { dir, gate, calls, apiFn, logs } = rig();
-  const result = await autoUnbuttonOnReply({ gate, user: OWNER, channel: "D1", thread: "1.1", text: "do option 1 right away", stateDir: dir, apiFn, token: "T", logFn: () => {}, now: new Date(2026, 10, 28, 13, 55) });
+  const result = await autoUnbuttonOnReply({ gate, user: OWNER, channel: "D1", thread: "1.1", text: "do option 1 right away", stateDir: dir, apiFn, token: "T", logFn: () => {}, now: new Date(2026, 10, 28, 13, 55), env: {} });
   assert.equal(result.cleared, true);
   assert.deepEqual(names(calls), ["chat.update"]);
   assert.equal(calls[0].body.ts, "1.1");
   assert.equal(calls[0].body.blocks.some((block) => block.type === "actions"), false);
+  assert.equal(calls[0].body.blocks[0].text.includes("Waiting on you."), false);
   const note = calls[0].body.blocks.at(-1).elements[0].text;
-  assert.match(note, /^Replied in text "do option 1 right away" at 13:55 · trace [0-9a-f]{12}$/);
-  const closed = traceEvents(dir).find((entry) => entry.event === "ask.closed");
-  assert.equal(note.endsWith(closed.hash.slice(0, 12)), true);
-  assert.equal(gate.verify({ anchor: note.slice(-12) }).ok, true);
+  assert.equal(note, 'Replied "do option 1 right away" · 13:55');
   assert.equal(readdirSync(path.join(dir, "posts")).filter((name) => name.endsWith(".json")).length, 0);
   assert.equal(readdirSync(path.join(dir, "posts", "done")).length, 1);
 
-  const again = await autoUnbuttonOnReply({ gate, user: OWNER, channel: "D1", thread: "1.1", text: "second reply", stateDir: dir, apiFn, token: "T", logFn: () => {} });
+  const again = await autoUnbuttonOnReply({ gate, user: OWNER, channel: "D1", thread: "1.1", text: "second reply", stateDir: dir, apiFn, token: "T", logFn: () => {}, env: {} });
   assert.deepEqual([again.cleared, again.reason, calls.length], [false, "no-open-post", 1]);
   assert.deepEqual(logs, []);
+
+  const anchored = rig();
+  const anchoredRes = await autoUnbuttonOnReply({ gate: anchored.gate, user: OWNER, channel: "D1", thread: "1.1", text: "do option 1 right away", stateDir: anchored.dir, apiFn: anchored.apiFn, token: "T", logFn: () => {}, now: new Date(2026, 10, 28, 13, 55), env: { SLACK_TRACE_ANCHOR: "1" } });
+  assert.equal(anchoredRes.cleared, true);
+  const anchoredNote = anchored.calls[0].body.blocks.at(-1).elements[0].text;
+  assert.match(anchoredNote, /^Replied "do option 1 right away" · 13:55 · trace [0-9a-f]{12}$/);
+  const closed = traceEvents(anchored.dir).find((entry) => entry.event === "ask.closed");
+  assert.equal(anchoredNote.endsWith(closed.hash.slice(0, 12)), true);
+  assert.equal(anchored.gate.verify({ anchor: anchoredNote.slice(-12) }).ok, true);
 });
 
 test("autoUnbuttonOnReply makes no API call when nothing is open, and keeps the ask when it cannot act", async () => {
@@ -118,17 +126,23 @@ test("B3: a typed reply finds an open ask by thread_ts even when the button post
   assert.deepEqual(calls.map((call) => [call.method, call.body.ts]), [["chat.update", "5.5"]]);
 });
 
-test("a click runs claim, trace, dispatch, then the screen, and stamps the closing trace anchor", async () => {
+test("a click runs claim, trace, dispatch, then updates the screen cleanly and stamps trace anchor only when SLACK_TRACE_ANCHOR=1", async () => {
   const setup = rig();
-  await withEnv({ ON_ACTION_CMD: "true" }, () => onBlockActions(setup.click(), setup.deps));
+  await withEnv({ ON_ACTION_CMD: "true", SLACK_TRACE_ANCHOR: undefined }, () => onBlockActions(setup.click(), setup.deps));
   assert.deepEqual(names(setup.calls), ["assistant.threads.setStatus", "chat.update"]);
   assert.deepEqual(traceEvents(setup.dir).map((entry) => entry.event), ["action.accepted", "hook.result", "ask.closed"]);
   const note = setup.calls[1].body.blocks.at(-1).elements[0].text;
-  assert.match(note, /^Selected "1\. Delete" at 03:04 · trace [0-9a-f]{12}$/);
-  assert.equal(note.endsWith(traceEvents(setup.dir)[2].hash.slice(0, 12)), true);
-  assert.equal(setup.gate.verify({ anchor: note.slice(-12) }).ok, true);
+  assert.equal(note, 'Selected "Delete" · 03:04');
+  assert.equal(setup.calls[1].body.blocks[0].text.includes("Waiting on you."), false);
   assert.equal(setup.calls[1].body.blocks.some((block) => block.type === "actions"), false);
   assert.equal(traceEvents(setup.dir)[1].data.route, "hook");
+
+  const anchored = rig();
+  await withEnv({ ON_ACTION_CMD: "true", SLACK_TRACE_ANCHOR: "1" }, () => onBlockActions(anchored.click(), anchored.deps));
+  const anchoredNote = anchored.calls[1].body.blocks.at(-1).elements[0].text;
+  assert.match(anchoredNote, /^Selected "Delete" · 03:04 · trace [0-9a-f]{12}$/);
+  assert.equal(anchoredNote.endsWith(traceEvents(anchored.dir)[2].hash.slice(0, 12)), true);
+  assert.equal(anchored.gate.verify({ anchor: anchoredNote.slice(-12) }).ok, true);
 });
 
 test("B3: a second click, a retry and a click with no open ask never dispatch again", async () => {
@@ -303,8 +317,8 @@ test("B2.4: when halted, every handler answers with Halted. or nothing, before a
 });
 
 test("B2.5: every event the receiver dispatches is subscribed in both manifests", () => {
-  assert.deepEqual(Object.keys(EVENT_ROUTES).sort(), ["agent_session_stopped", "app_home_opened", "message"]);
-  assert.deepEqual([...EVENT_SUBSCRIPTIONS].sort(), ["agent_session_stopped", "app_home_opened", "message.im"]);
+  assert.deepEqual(Object.keys(EVENT_ROUTES).sort(), ["agent_session_stopped", "app_home_opened", "app_mention", "message", "reaction_added"]);
+  assert.deepEqual([...EVENT_SUBSCRIPTIONS].sort(), ["agent_session_stopped", "app_home_opened", "app_mention", "message.im", "reaction_added"]);
   const appsDir = path.join(here, "../../panel/slack/apps");
   const manifests = readdirSync(appsDir).filter((name) => name.endsWith(".yaml")).map((name) => readFileSync(path.join(appsDir, name), "utf8"));
   for (const event of EVENT_SUBSCRIPTIONS) {
@@ -350,4 +364,159 @@ test("markProcessing uses assistant.threads by default and agent sessions when e
   const sessions = await markProcessing({ ...base, env: { SLACK_AGENT_SESSIONS: "1" }, title: "demo / task" });
   assert.equal(sessions.mode, "agents.sessions");
   assert.deepEqual(calls.map((call) => call.method), ["agents.sessions.setStatus", "agents.sessions.rename"]);
+  calls.length = 0;
+  const disabled = await markProcessing({ ...base, env: { SLACK_STATUS_BAR: "0", SLACK_AGENT_SESSIONS: "1" }, title: "demo / task" });
+  assert.equal(disabled.mode, "disabled");
+  assert.deepEqual(calls, []);
+});
+
+test("stripBotMention and prompt builders clean leading mentions and keep context", () => {
+  assert.equal(stripBotMention("<@UBOT123> check status"), "check status");
+  assert.equal(stripBotMention("  <@UBOT123>:  run tests "), "run tests");
+  assert.equal(stripBotMention("<@UBOT123> <@UBOT456>: hello"), "hello");
+  assert.equal(stripBotMention("plain text <@UBOT123>"), "plain text <@UBOT123>");
+  assert.match(buildMentionPrompt({ channel: "C1", ts: "2.1", thread: "2.1", text: "status", parent: "root" }), /^\[Mention\].*slack:C1:2\.1.*Parent message: root/s);
+  assert.match(buildThreadPrompt({ channel: "C1", ts: "2.2", thread: "2.1", text: "follow up" }), /^\[Thread\].*slack:C1:2\.1/);
+});
+
+test("onAppMention tracks the thread, dispatches clean text, and ignores bots and strangers", async () => {
+  const setup = rig();
+  const captured = path.join(setup.dir, "mention-event.json");
+  const script = "const fs=require('fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0,'utf8'))";
+  const cmd = `${process.execPath} -e "${script}" ${captured}`;
+
+  await withEnv({ ON_ACTION_CMD: cmd }, async () => {
+    await onAppMention({ type: "app_mention", channel: "C9", ts: "10.1", user: "UOTHER", text: "<@UBOT1> hi" }, setup.deps);
+    await onAppMention({ type: "app_mention", channel: "C9", ts: "10.2", user: OWNER, bot_id: "B1", text: "<@UBOT1> hi" }, setup.deps);
+    await onAppMention({ type: "app_mention", channel: "C9", ts: "10.3", user: OWNER, bot_profile: { id: "B1" }, text: "<@UBOT1> hi" }, setup.deps);
+  });
+  assert.equal(existsSync(captured), false);
+  assert.equal(isTrackedThread(setup.dir, "C9", "10.1"), false);
+
+  await withEnv({ ON_ACTION_CMD: cmd }, () =>
+    onAppMention({ type: "app_mention", channel: "C9", ts: "10.4", user: OWNER, text: "<@UBOT1>: check build" }, setup.deps),
+  );
+  const payload = JSON.parse(readFileSync(captured, "utf8"));
+  assert.equal(payload.kind, "mention");
+  assert.equal(payload.channel, "C9");
+  assert.equal(payload.thread, "10.4");
+  assert.equal(payload.label, "check build");
+  assert.match(payload.prompt, /^\[Mention\]/);
+  assert.equal(isTrackedThread(setup.dir, "C9", "10.4"), true);
+  assert.equal(getThreadRecord(setup.dir, "C9", "10.4").kind, "mention");
+});
+
+test("app_mention and message for the same channel event deduplicate to one dispatch", async () => {
+  const setup = rig();
+  const out = path.join(setup.dir, "events.jsonl");
+  const script = "const fs=require('fs');fs.appendFileSync(process.argv[1],fs.readFileSync(0,'utf8'))";
+  const cmd = `${process.execPath} -e "${script}" ${out}`;
+  touchThread(setup.dir, "C8", "20.0", { kind: "mention" });
+
+  await withEnv({ ON_ACTION_CMD: cmd }, async () => {
+    await onAppMention({ type: "app_mention", channel: "C8", ts: "20.1", thread_ts: "20.0", user: OWNER, text: "<@UBOT1> ship it" }, setup.deps);
+    await onDirectMessage({ type: "message", channel_type: "channel", channel: "C8", ts: "20.1", thread_ts: "20.0", user: OWNER, text: "<@UBOT1> ship it" }, setup.deps);
+  });
+  const rows = readFileSync(out, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, "mention");
+  assert.equal(rows[0].label, "ship it");
+});
+
+test("tracked channel thread replies dispatch with parent context and ignore untracked channel traffic", async () => {
+  const setup = rig();
+  const out = path.join(setup.dir, "thread-events.jsonl");
+  const script = "const fs=require('fs');fs.appendFileSync(process.argv[1],fs.readFileSync(0,'utf8'))";
+  const cmd = `${process.execPath} -e "${script}" ${out}`;
+
+  await withEnv({ ON_ACTION_CMD: cmd }, async () => {
+    await onDirectMessage({ type: "message", channel_type: "channel", channel: "C7", ts: "30.1", user: OWNER, text: "root noise" }, setup.deps);
+    await onDirectMessage({ type: "message", channel_type: "channel", channel: "C7", ts: "30.2", thread_ts: "30.1", user: OWNER, text: "untracked reply" }, setup.deps);
+  });
+  assert.equal(existsSync(out), false);
+  assert.deepEqual(setup.calls, []);
+
+  touchThread(setup.dir, "C7", "30.1", { kind: "mention", sessionId: "sess_existing" });
+  await withEnv({ ON_ACTION_CMD: cmd }, async () => {
+    await onDirectMessage({ type: "message", channel_type: "channel", channel: "C7", ts: "30.3", thread_ts: "30.1", user: OWNER, bot_id: "B1", text: "bot echo" }, setup.deps);
+    await onDirectMessage({ type: "message", channel_type: "channel", channel: "C7", ts: "30.4", thread_ts: "30.1", user: OWNER, text: "follow up" }, setup.deps);
+  });
+  const rows = readFileSync(out, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, "thread");
+  assert.equal(rows[0].thread, "30.1");
+  assert.equal(rows[0].label, "follow up");
+  assert.match(rows[0].prompt, /Parent message: parent text/);
+  assert.equal(getThreadRecord(setup.dir, "C7", "30.1").sessionId, "sess_existing");
+  assert.equal(setup.calls.some((call) => call.method === "conversations.replies"), true);
+});
+
+test("when halted, tracked channel threads and owner app_mention receive Halted. while untracked channel messages stay silent", async () => {
+  const setup = rig();
+  touchThread(setup.dir, "C6", "40.0", { kind: "mention" });
+  setup.gate.halt("stop button");
+
+  await onDirectMessage({ type: "message", channel_type: "channel", channel: "C6", ts: "40.9", thread_ts: "99.9", user: OWNER, text: "untracked" }, setup.deps);
+  assert.deepEqual(setup.calls, []);
+
+  await onDirectMessage({ type: "message", channel_type: "channel", channel: "C6", ts: "40.1", thread_ts: "40.0", user: OWNER, text: "continue" }, setup.deps);
+  assert.equal(setup.calls[0].method, "chat.postMessage");
+  assert.equal(setup.calls[0].body.channel, "C6");
+  assert.equal(setup.calls[0].body.thread_ts, "40.0");
+  assert.equal(setup.calls[0].body.text, "Halted.");
+
+  setup.calls.length = 0;
+  await onAppMention({ type: "app_mention", channel: "C6", ts: "41.1", user: OWNER, text: "<@UBOT1> hello" }, setup.deps);
+  assert.equal(setup.calls[0].method, "chat.postMessage");
+  assert.equal(setup.calls[0].body.channel, "C6");
+  assert.equal(setup.calls[0].body.thread_ts, "41.1");
+  assert.equal(setup.calls[0].body.text, "Halted.");
+});
+
+test("onBlockActions records the thread in threads.json when admitted", async () => {
+  const setup = rig();
+  await withEnv({ ON_ACTION_CMD: "true" }, () => onBlockActions(setup.click(), setup.deps));
+  assert.equal(isTrackedThread(setup.dir, "D1", "1.1"), true);
+  assert.equal(getThreadRecord(setup.dir, "D1", "1.1").kind, "button");
+});
+
+test("onReactionAdded routes owner DM and tracked channel reactions while ignoring untracked channels and non-owners", async () => {
+  const setup = rig();
+  touchThread(setup.dir, "C9", "50.0", { kind: "mention", sessionId: "sess_react" });
+  const out = path.join(setup.dir, "react-events.jsonl");
+  const script = "const fs=require('fs'); fs.appendFileSync(process.argv[1], fs.readFileSync(0,'utf8'));";
+  const cmd = `${process.execPath} -e "${script}" ${out}`;
+
+  const apiFn = async (method, _token, body) => {
+    setup.calls.push({ method, body });
+    if (method === "conversations.replies" && body.channel === "C9") {
+      return { ok: true, messages: [{ ts: body.ts, thread_ts: "50.0", text: "tracked reply" }] };
+    }
+    if (method === "conversations.replies" && body.channel === "D2") {
+      return { ok: true, messages: [{ ts: body.ts, text: "dm root message" }] };
+    }
+    return { ok: true, messages: [] };
+  };
+  const deps = { ...setup.deps, apiFn, cmd };
+
+  await onReactionAdded({ type: "reaction_added", user: "UOTHER", reaction: "thumbsup", item: { type: "message", channel: "D2", ts: "60.1" } }, deps);
+  await onReactionAdded({ type: "reaction_added", user: OWNER, reaction: "thumbsup", item: { type: "message", channel: "C_UNTRACKED", ts: "61.1" } }, deps);
+  await onReactionAdded({ type: "reaction_added", user: OWNER, reaction: "thumbsup", item: { type: "message", channel: "D2", ts: "60.1" } }, deps);
+  await onReactionAdded({ type: "reaction_added", user: OWNER, reaction: "thumbsup", item: { type: "message", channel: "D2", ts: "60.1" } }, deps);
+  await onReactionAdded({ type: "reaction_added", user: OWNER, reaction: "fire", item: { type: "message", channel: "C9", ts: "50.5" } }, deps);
+
+  const rows = readFileSync(out, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].kind, "reaction");
+  assert.equal(rows[0].channel, "D2");
+  assert.equal(rows[0].thread, "60.1");
+  assert.equal(rows[0].action, "thumbsup");
+  assert.match(rows[0].prompt, /dm root message/);
+  assert.equal(rows[1].kind, "reaction");
+  assert.equal(rows[1].channel, "C9");
+  assert.equal(rows[1].thread, "50.0");
+  assert.equal(rows[1].action, "fire");
+  assert.match(rows[1].prompt, /tracked reply/);
+  assert.equal(getThreadRecord(setup.dir, "C9", "50.0").sessionId, "sess_react");
+  assert.match(buildReactionPrompt({ channel: "D2", ts: "60.1", thread: "60.1", reaction: ":eyes:", itemText: "hi" }), /:eyes:/);
 });

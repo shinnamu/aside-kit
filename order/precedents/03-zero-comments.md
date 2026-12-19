@@ -7,4 +7,4 @@ Kit code carries no comments. A rule or a warning that used to live in a comment
 
 Why: comments lie because nothing checks them. A precedent is reviewed prose and a test name is enforced by a run. `tests/order/zero-comments.test.mjs` scans every kit `.mjs`, `.js`, `.sh`, `.css` and `.html` file and fails on any comment.
 
-The exceptions are the user-editable slots `panel/extension/custom.css` and `panel/extension/custom.js`, which are meant to be edited by hand. Shebang lines are not comments.
+Shebang lines are not comments.

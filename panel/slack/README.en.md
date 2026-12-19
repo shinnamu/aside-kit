@@ -16,7 +16,8 @@ npm run test:panel
 
 ## File layout
 
-- `apps/`: minimal-permission Slack manifests (`*.yaml`) and SVG icons (`*.svg`) for the four role-split apps (`agent`, `browser`, `routines`, `pulse`).
+- `apps/`: minimal-permission Slack manifests (`*.yaml`) and SVG icons (`*.svg`) for the four role-split apps (`agent`, `agents`, `browser`, `routines`).
+- `agents.mjs`: resolves `SLACK_AGENT` against `<stateDir>/agents.json` (or `SLACK_AGENTS_CONFIG`) into custom `username`, `icon_url`, and `icon_emoji` for the `Agents` handoff app.
 - `cli/slack.mjs`: the post/edit/stream/state-dir implementation. Node standard library only; validation is done by `validateOutput` from `order/output.mjs`.
 - `cli/post.sh`, `cli/edit.sh`: thin wrappers that call `slack.mjs`.
 - `receiver.mjs`: the long-running Socket Mode receiver. Routes buttons, DMs, slash commands and modal submissions to a command hook or to cards.
@@ -49,12 +50,12 @@ Pass tokens through environment variables, never directly in files or command-li
 
 ### The four app manifests and icons
 
-| App | Manifest | Icon | Role summary |
+| Icon | App | Manifest | Role summary |
 | --- | --- | --- | --- |
-| Agent | `apps/agent.yaml` | `apps/agent.svg` | General/compound DMs, Agent Sessions, `agent_session_stopped`, Interactivity |
-| Browser | `apps/browser.yaml` | `apps/browser.svg` | URL/tab/capture DMs, Agent Sessions, `agent_session_stopped`, Interactivity |
-| Routines | `apps/routines.yaml` | `apps/routines.svg` | Periodic report DMs, Agent Sessions, `agent_session_stopped`, App Home routine list, `/routines [ls\|status]` slash command |
-| Pulse | `apps/pulse.yaml` | `apps/pulse.svg` | 1-bit signal App Home only (`messages_tab_enabled: false`, subscribes only to `app_home_opened`). Content for the home is published directly with `views.publish` (the receiver only records the event). |
+| <img src="./apps/agent.svg" width="24" height="24" alt="Agent icon"> | Agent | `apps/agent.yaml` | General/compound DMs, Agent Sessions, `agent_session_stopped`, Interactivity |
+| <img src="./apps/agents.svg" width="24" height="24" alt="Agents icon"> | Agents | `apps/agents.yaml` | Remote approval and handoff inbox for external agents (`chat:write`, `chat:write.customize`, Socket Mode, Interactivity, `home_tab_enabled: false`) |
+| <img src="./apps/browser.svg" width="24" height="24" alt="Browser icon"> | Browser | `apps/browser.yaml` | URL/tab/capture DMs, Agent Sessions, `agent_session_stopped`, Interactivity |
+| <img src="./apps/routines.svg" width="24" height="24" alt="Routines icon"> | Routines | `apps/routines.yaml` | Periodic report DMs, Agent Sessions, `agent_session_stopped`, App Home routine list (+ optional read-only Edge section), `/routines [ls\|status]` |
 
 ## The owner check is fail-closed
 
@@ -89,6 +90,37 @@ A root post starts with one `**owner / task**` line and a blank line, and closes
 
 Setting `MENTION='things to approve myself'` mentions the `SLACK_OWNER_ID` user. Without `SLACK_OWNER_ID` a mention post fails, which reduces missed notifications.
 
+## Agents handoff hub (`SLACK_AGENT`, `SLACK_BUTTONS`, `agents.json`)
+
+Agents collects requests in a Slack channel, not in an App Home tab. With `chat:write.customize`, each card can show the sender’s name and icon. A display name is not proof of identity.
+
+Place `agents.json` in the state directory (or point `SLACK_AGENTS_CONFIG` to it) with each agent's `name` (or `username`) and optional `https://` `icon_url` (or `icon_emoji`):
+
+```json
+{
+  "agents": {
+    "helper": {
+      "name": "Helper",
+      "icon_url": "https://example.com/icons/helper.png"
+    }
+  }
+}
+```
+
+Pass `SLACK_AGENT` to select the sender identity, and optionally `SLACK_BUTTONS` (comma-separated string such as `"*Run,Hold"` or a JSON array of 1 to 5 strings / `{ label, primary }` objects; leading `*` marks the primary button) for standalone action buttons without numbered prose choices:
+
+```bash
+state=$(mktemp -d)
+printf '%s\n' '{"agents":{"helper":{"name":"Helper"}}}' > "$state/agents.json"
+printf '**Review the draft**\n- Context: The draft is ready.\n- Next: Start the review or put it on hold.\n' \
+  | ASIDE_PANEL_STATE_DIR="$state" SLACK_AGENT=helper SLACK_BUTTONS='*Run,Hold' \
+    ./cli/post.sh --dry-run C0123456789
+```
+
+This example does not post to Slack. For live use, invite the app to the channel and point the sender and receiver at the same state directory. `Run` and `Hold` are labels. Your `ON_ACTION_CMD` hook decides what each click does.
+
+When hydrating thread context, `magpie/entry-slack-thread/slack-thread.hooks.ts` resolves custom `username` before `bot_profile.name` so each handoff card keeps its real sender identity.
+
 ## Numbered choice buttons
 
 Write `추천은 N번:` or `Recommendation: option N:` right below the numbered choices and buttons appear.
@@ -121,7 +153,7 @@ If the command hook is missing or fails, the event is kept in `queue.jsonl` in t
 
 Slash commands, non-`choice_` button actions and modal submissions go to the cards. Cards are always on. The built-in cards are `plan` (the streaming plan's feedback buttons), `table` (table blocks) and `routines`. User cards are passed to `createCards({ cards })` in the shape `{ id, onSlashCommand, onAction, onViewSubmission, onEvent }`. A card that throws is logged and skipped, and every dispatch is refused when the gate is halted or the actor is not the owner.
 
-`/routines ls` and `/routines status` read `GET /v1/routines` on the local Pulse daemon and show the list. Read-only; when the daemon is down they honestly say so.
+`/routines ls` and `/routines status` read the local Aside `state.db` in read-only mode to show routines and recent runs. When the database is absent or unreadable they honestly say so.
 
 ## Streaming replies
 
@@ -139,11 +171,11 @@ Read-only Web API methods (`conversations.replies`, `conversations.history`, `co
 
 Without a body on stdin, the body is looked up in the ask record (`posts/<id>.json`) saved in the state directory; failing that, `conversations.history` is tried. This path also claims the open ask first (moved to `posts/done/`) before fixing the screen.
 
-The receiver does this itself too. Reply in text to a thread of a post that still has buttons and `autoUnbuttonOnReply` claims the thread's open ask first, traces it, collects the stale buttons, and leaves a note like `Replied in text "..." at 13:55 · trace 3fa9c1d2e4b7`. The scope is DMs (see "single-use consent and its scope" below).
+The receiver does this itself too. Reply in text to a thread of a post that still has buttons and `autoUnbuttonOnReply` claims the thread's open ask first, traces it, collects the stale buttons, and leaves a note like `Replied "..." · 13:55` (adding `· trace 3fa9c1d2e4b7` when `SLACK_TRACE_ANCHOR=1`). The scope is DMs (see "single-use consent and its scope" below).
 
 ## The public parts
 
-Outside code should import the curated subpaths, not the files behind them. `examples/minimal-bot.mjs` in the repository root runs these parts without a network. The full map of 20 names is in the root README.
+Outside code should import the curated subpaths, not the files behind them. `examples/minimal-bot.mjs` in the repository root runs these parts without a network. The full map of 16 names is in the root README.
 
 | Subpath | Exported names |
 |---|---|
@@ -212,7 +244,7 @@ Hook child processes do not inherit `SLACK_APP_TOKEN` (nor `TRACE_KEY`, `SLACK_T
 
 `<stateDir>/trace.jsonl` is the SHA-256 hash-chained JSONL written by the receiver and `createGate`. Entries carry exactly `seq`, `at`, `event`, `data`, `prevHash`, `hash`; any other field makes `verifyTrace` reject with `unknown_field`. The events recorded are `action.accepted`, `action.rejected` (`not_owner`, `replayed`, `halted`, `expired`), `ask.closed`, `halt`, `resume`, `hook.result` (`sha256` instead of a body). Every write takes the lock file and re-reads the last line from disk, so the receiver and other processes can write the same file without splitting the chain. If the writer dies mid-line and only the last line is broken, the fragment is moved aside to `trace.torn-<time>`, a `trace.recovered` entry is left, and writing continues. A break anywhere else is a real tamper signal and stops with `ERR_TRACE_BROKEN`. Slack bot, user and app-level tokens and `hooks.slack.com/actions|commands/` paths are masked before hashing.
 
-What this chain proves is in-place edits, deletion and reordering. **Truncation of the tail and wholesale rewriting cannot be caught with local hashes alone**, because anyone who can write the file can recompute the hashes from scratch. To catch that, compare against an anchor outside the file. When the receiver closes a button it stamps the first 12 characters of the head hash into the Slack context line (`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). `gate.verify({ anchor: "3fa9c1d2e4b7" })` or `verifyTrace(lines, { anchor })` confirms the entry is still in the chain. Under the same user's permissions there is no way to make a local-only trace tamper-proof.
+What this chain proves is in-place edits, deletion and reordering. **Truncation of the tail and wholesale rewriting cannot be caught with local hashes alone**, because anyone who can write the file can recompute the hashes from scratch. To catch that, compare against an anchor outside the file. With `SLACK_TRACE_ANCHOR=1`, when the receiver closes a button it stamps the first 12 characters of the head hash into the Slack context line (`Selected "..." · 14:02 · trace 3fa9c1d2e4b7`, hidden by default as `Selected "..." · 14:02`). `gate.verify({ anchor: "3fa9c1d2e4b7" })` or `verifyTrace(lines, { anchor })` confirms the entry is still in the chain. Under the same user's permissions there is no way to make a local-only trace tamper-proof.
 
 ## State directory
 

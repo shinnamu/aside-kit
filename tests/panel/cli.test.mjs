@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGate } from "../../panel/slack/gate.mjs";
 import { validateOutput } from "../../order/output.mjs";
+import { postDryRun } from "../post-dry-run.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(path.dirname(here));
@@ -125,28 +126,271 @@ function runCli(text, options) {
   const env = { PATH: process.env.PATH };
   if (options.requireHeader) env.REQUIRE_HEADER = "1";
   if (options.requireClosing) env.REQUIRE_CLOSING = "1";
-  return spawnSync("bash", [path.join(root, "panel/slack/cli/post.sh"), "--dry-run", "C0123456789"], { input: text, encoding: "utf8", env });
+  return postDryRun(text, env, "C0123456789");
 }
 
-for (const item of cases) {
-  test(`cli and library agree: ${item.name}`, () => {
-    const text = item.text + (item.repeat ? item.repeat.char.repeat(item.repeat.count) : "");
-    const node = validateOutput(text, item.options);
-    assert.equal(node.ok, item.expect.ok, `library: ${JSON.stringify(node.errors)}`);
-    if (!item.expect.ok) {
-      assert.equal(node.errors[0].code, item.expect.code);
-      assert.ok(node.errors[0].message.includes(item.expect.message), `library message: ${node.errors[0].message}`);
-    }
-    if (item.options?.allowLong || item.options?.maxRoot) {
-      const cliResult = runCli(text, item.options);
-      assert.equal(cliResult.status, 2, "the CLI has no allowLong or maxRoot bypass any more");
-      return;
-    }
-    const cliResult = runCli(text, item.options);
-    assert.equal(cliResult.status === 0, item.expect.ok, `cli: ${cliResult.stderr}`);
-    if (!item.expect.ok) {
-      assert.equal(cliResult.status, 2);
-      assert.ok(cliResult.stderr.includes(item.expect.message), `cli message: ${cliResult.stderr}`);
-    }
+describe("shared CLI fixtures", { concurrency: 4 }, () => {
+  for (const item of cases) {
+    test(`cli and library agree: ${item.name}`, async () => {
+      const text = item.text + (item.repeat ? item.repeat.char.repeat(item.repeat.count) : "");
+      const node = validateOutput(text, item.options);
+      assert.equal(node.ok, item.expect.ok, `library: ${JSON.stringify(node.errors)}`);
+      if (!item.expect.ok) {
+        assert.equal(node.errors[0].code, item.expect.code);
+        assert.ok(node.errors[0].message.includes(item.expect.message), `library message: ${node.errors[0].message}`);
+      }
+      const cliResult = await runCli(text, item.options);
+      if (item.options?.allowLong || item.options?.maxRoot) {
+        assert.equal(cliResult.status, 2, "the CLI has no allowLong or maxRoot bypass any more");
+        return;
+      }
+      assert.equal(cliResult.status === 0, item.expect.ok, `cli: ${cliResult.stderr}`);
+      if (!item.expect.ok) {
+        assert.equal(cliResult.status, 2);
+        assert.ok(cliResult.stderr.includes(item.expect.message), `cli message: ${cliResult.stderr}`);
+      }
+    });
+  }
+});
+
+test("slack.mjs react validates usage and help output", () => {
+  const help = spawnSync(process.execPath, [path.join(root, "panel/slack/cli/slack.mjs"), "react", "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /slack\.mjs react \[--remove\] <channel> <ts> <emoji>/);
+
+  const missing = spawnSync(process.execPath, [path.join(root, "panel/slack/cli/slack.mjs"), "react", "C123"], { encoding: "utf8" });
+  assert.equal(missing.status, 2);
+});
+
+test("neutral numbered choice cards render buttons without primary style and respect SLACK_POST_NO_MENTION=1", async () => {
+  const neutralCard = "**inbox / 감각 질문**\n\n1. 첫째 방향\n2. 둘째 방향\n3. 셋째 방향\n\n숨김 예측 맞힘: 3개 중 2개\n\nWaiting on Namu.";
+  const dryWaiting = await postDryRun(neutralCard, { PATH: process.env.PATH, SLACK_OWNER_ID: "UOWNER", SLACK_AUTO_MENTION_CHOICES: "1" }, "C0123456789");
+  assert.equal(dryWaiting.status, 0, dryWaiting.stderr);
+  const waitingPayload = JSON.parse(dryWaiting.stdout).root;
+  const waitingActions = waitingPayload.blocks.find((block) => block.type === "actions");
+  assert.ok(waitingActions);
+  assert.equal(waitingActions.elements.length, 3);
+  assert.equal(waitingActions.elements.every((button) => !("style" in button)), true);
+  assert.ok(waitingPayload.blocks.some((block) => block.block_id === "mention"));
+
+  const dryNoMention = await postDryRun(neutralCard, { PATH: process.env.PATH, SLACK_OWNER_ID: "UOWNER", SLACK_AUTO_MENTION_CHOICES: "1", SLACK_POST_NO_MENTION: "1" }, "C0123456789");
+  assert.equal(dryNoMention.status, 0, dryNoMention.stderr);
+  const noMentionPayload = JSON.parse(dryNoMention.stdout).root;
+  assert.ok(noMentionPayload.blocks.some((block) => block.type === "actions"));
+  assert.equal(noMentionPayload.blocks.some((block) => block.block_id === "mention"), false);
+
+  const dir = sandbox();
+  const hookOut = path.join(dir, "hook.json");
+  const hookCmd = `${JSON.stringify(process.execPath)} -e 'const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(hookOut)}, fs.readFileSync(0, "utf8"));'`;
+  const posted = harnessed(dir, ["post", "C0123456789"], neutralCard, {
+    SLACK_BUTTONS_STATE_DIR: dir,
+    SLACK_OWNER_ID: "UOWNER",
+    SLACK_AUTO_MENTION_CHOICES: "1",
+    SLACK_POST_NO_MENTION: "1",
+    ON_POST_CMD: hookCmd,
   });
-}
+  assert.equal(posted.status, 0, posted.stderr);
+  const hookDetail = JSON.parse(readFileSync(hookOut, "utf8"));
+  assert.equal(hookDetail.mention, false);
+  assert.equal("todo" in hookDetail, false);
+  assert.ok(hookDetail.payload.blocks.some((block) => block.type === "actions"));
+  assert.equal(hookDetail.payload.blocks.some((block) => block.block_id === "mention"), false);
+
+  for (const nonWaiting of [
+    "**inbox / 요약**\n\n1. 첫째 항목\n2. 둘째 항목\n\nAll set.",
+    "**inbox / 요약**\n\n1. 첫째 항목\n2. 둘째 항목",
+  ]) {
+    const dryDigest = await postDryRun(nonWaiting, { PATH: process.env.PATH, SLACK_OWNER_ID: "UOWNER", SLACK_AUTO_MENTION_CHOICES: "1" }, "C0123456789");
+    assert.equal(dryDigest.status, 0, dryDigest.stderr);
+    const digestPayload = JSON.parse(dryDigest.stdout).root;
+    assert.equal(digestPayload.blocks.some((block) => block.type === "actions"), false);
+  }
+});
+
+test("SLACK_BUTTONS renders standalone action buttons, honors mentions, and avoids duplicating onto ===THREAD=== replies", async () => {
+  const dir = sandbox();
+  const handoffBody = "**helper / handoff**\n\nReady to proceed.\n\n===THREAD===\n\nDetails for the thread.";
+
+  const dry = await postDryRun(handoffBody, {
+    PATH: process.env.PATH,
+    SLACK_OWNER_ID: "UOWNER",
+    SLACK_BUTTONS: "*Run,Hold",
+    SLACK_AUTO_MENTION_CHOICES: "1",
+  }, "C0123456789");
+  assert.equal(dry.status, 0, dry.stderr);
+  const dryDoc = JSON.parse(dry.stdout);
+  const dryActions = dryDoc.root.blocks.find((block) => block.type === "actions");
+  assert.ok(dryActions);
+  assert.deepEqual(
+    dryActions.elements.map((el) => ({ action_id: el.action_id, text: el.text.text, style: el.style })),
+    [
+      { action_id: "choice_1", text: "Run", style: "primary" },
+      { action_id: "choice_2", text: "Hold", style: undefined },
+    ],
+  );
+  assert.ok(dryDoc.root.blocks.some((block) => block.block_id === "mention"));
+  assert.equal(dryDoc.replies.length, 1);
+  assert.equal(dryDoc.replies[0].blocks.some((block) => block.type === "actions"), false);
+
+  const dryNoMention = await postDryRun(handoffBody, {
+    PATH: process.env.PATH,
+    SLACK_OWNER_ID: "UOWNER",
+    SLACK_BUTTONS: "*Run,Hold",
+    SLACK_AUTO_MENTION_CHOICES: "1",
+    SLACK_POST_NO_MENTION: "1",
+  }, "C0123456789");
+  assert.equal(dryNoMention.status, 0, dryNoMention.stderr);
+  const dryNoMentionDoc = JSON.parse(dryNoMention.stdout);
+  assert.ok(dryNoMentionDoc.root.blocks.some((block) => block.type === "actions"));
+  assert.equal(dryNoMentionDoc.root.blocks.some((block) => block.block_id === "mention"), false);
+
+  const posted = harnessed(dir, ["post", "C0123456789"], handoffBody, {
+    SLACK_BUTTONS_STATE_DIR: dir,
+    SLACK_OWNER_ID: "UOWNER",
+    SLACK_BUTTONS: "*Run,Hold",
+    SLACK_AUTO_MENTION_CHOICES: "1",
+  });
+  assert.equal(posted.status, 0, posted.stderr);
+  assert.equal(posted.sent.length, 2);
+  const [rootSent, replySent] = posted.sent;
+  const rootActions = rootSent.payload.blocks.find((block) => block.type === "actions");
+  assert.match(rootActions.block_id, /^choices:[0-9a-f]{16}$/);
+  assert.equal(replySent.payload.blocks.some((block) => block.type === "actions"), false);
+
+  const records = openAsks(dir);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].id, rootActions.block_id.replace("choices:", ""));
+
+  const gate = createGate({ ownerId: "UOWNER", stateDir: dir });
+  const click = {
+    user: { id: "UOWNER" },
+    channel: { id: "C0123456789" },
+    message: { ts: rootSent.payload ? "111.221" : "" },
+    actions: [{ ...rootActions.elements[0], block_id: rootActions.block_id }],
+  };
+  assert.equal(gate.admit(click).ok, true);
+  assert.equal(gate.admit(click).reason, "replayed");
+});
+
+test("SLACK_BUTTONS supports JSON arrays and fails exit 2 on invalid or oversized input", async () => {
+  const plainBody = "**planner / step**\n\nChoose next step.\n\nWaiting on you.";
+  const jsonStrButtons = await postDryRun(plainBody, {
+    PATH: process.env.PATH,
+    SLACK_BUTTONS: JSON.stringify(["*Run", "Hold"]),
+  }, "C0123456789");
+  assert.equal(jsonStrButtons.status, 0, jsonStrButtons.stderr);
+  const strActions = JSON.parse(jsonStrButtons.stdout).root.blocks.find((block) => block.type === "actions");
+  assert.equal(strActions.elements[0].text.text, "Run");
+  assert.equal(strActions.elements[0].style, "primary");
+  assert.equal(strActions.elements[1].text.text, "Hold");
+  assert.equal("style" in strActions.elements[1], false);
+
+  const jsonObjButtons = await postDryRun(plainBody, {
+    PATH: process.env.PATH,
+    SLACK_BUTTONS: JSON.stringify([{ label: "Run", primary: true }, { label: "Hold" }]),
+  }, "C0123456789");
+  assert.equal(jsonObjButtons.status, 0, jsonObjButtons.stderr);
+  const objActions = JSON.parse(jsonObjButtons.stdout).root.blocks.find((block) => block.type === "actions");
+  assert.equal(objActions.elements[0].text.text, "Run");
+  assert.equal(objActions.elements[0].style, "primary");
+  assert.equal(objActions.elements[1].text.text, "Hold");
+  assert.equal("style" in objActions.elements[1], false);
+
+  for (const bad of [
+    "[]",
+    "[invalid",
+    "Run,,Hold",
+    "*",
+    "One,Two,Three,Four,Five,Six",
+    JSON.stringify(["1", "2", "3", "4", "5", "6"]),
+  ]) {
+    const failed = await postDryRun(plainBody, { PATH: process.env.PATH, SLACK_BUTTONS: bad }, "C0123456789");
+    assert.equal(failed.status, 2, `expected exit 2 for ${bad}`);
+  }
+});
+
+test("SLACK_AGENT resolves identity from SLACK_AGENTS_CONFIG or <stateDir>/agents.json and respects SLACK_USERNAME override", async () => {
+  const dir = sandbox();
+  const customConfig = path.join(dir, "custom-agents.json");
+  writeFileSync(customConfig, JSON.stringify({
+    agents: {
+      helper: { name: "Helper", icon_url: "https://example.com/helper.png" },
+      reviewer: { username: "Reviewer", icon_emoji: ":mag:" },
+    },
+  }));
+  const defaultConfig = path.join(dir, "agents.json");
+  writeFileSync(defaultConfig, JSON.stringify({
+    planner: { name: "Planner", icon_url: "https://example.com/planner.png" },
+  }));
+
+  const handoffBody = "**helper / handoff**\n\nStatus update.\n\n===THREAD===\n\nMore details.";
+  const withCustom = await postDryRun(handoffBody, {
+    PATH: process.env.PATH,
+    SLACK_AGENT: "helper",
+    SLACK_AGENTS_CONFIG: customConfig,
+  }, "C0123456789");
+  assert.equal(withCustom.status, 0, withCustom.stderr);
+  const customDoc = JSON.parse(withCustom.stdout);
+  assert.equal(customDoc.root.username, "Helper");
+  assert.equal(customDoc.root.icon_url, "https://example.com/helper.png");
+  assert.equal(customDoc.replies[0].username, "Helper");
+  assert.equal(customDoc.replies[0].icon_url, "https://example.com/helper.png");
+
+  const withDefault = await postDryRun(body, {
+    PATH: process.env.PATH,
+    SLACK_BUTTONS_STATE_DIR: dir,
+    SLACK_AGENT: "PLANNER",
+  }, "C0123456789");
+  assert.equal(withDefault.status, 0, withDefault.stderr);
+  const defaultDoc = JSON.parse(withDefault.stdout);
+  assert.equal(defaultDoc.root.username, "Planner");
+  assert.equal(defaultDoc.root.icon_url, "https://example.com/planner.png");
+
+  const withOverride = await postDryRun(body, {
+    PATH: process.env.PATH,
+    SLACK_AGENT: "helper",
+    SLACK_AGENTS_CONFIG: customConfig,
+    SLACK_USERNAME: "Custom Helper",
+  }, "C0123456789");
+  assert.equal(withOverride.status, 0, withOverride.stderr);
+  const overrideDoc = JSON.parse(withOverride.stdout);
+  assert.equal(overrideDoc.root.username, "Custom Helper");
+  assert.equal(overrideDoc.root.icon_url, "https://example.com/helper.png");
+
+  const unknownAgent = await postDryRun(body, {
+    PATH: process.env.PATH,
+    SLACK_AGENT: "missing-agent",
+    SLACK_AGENTS_CONFIG: customConfig,
+  }, "C0123456789");
+  assert.equal(unknownAgent.status, 2);
+
+  const missingConfig = await postDryRun(body, {
+    PATH: process.env.PATH,
+    SLACK_AGENT: "helper",
+    SLACK_AGENTS_CONFIG: path.join(dir, "does-not-exist.json"),
+  }, "C0123456789");
+  assert.equal(missingConfig.status, 2);
+});
+
+test("choice buttons show short title before colon while preserving full choice text in value", async () => {
+  const cardWithColons = [
+    "**robots / 예측**",
+    "",
+    "1. **짧은 질문 2~3개 먼저**: 계기·소개·거리감을 끌어낸 뒤 초안 작성",
+    "2. 14:30에 바로 발주: 시간 콜론은 유지",
+    "3. 14:30에 확인만 하기",
+    "",
+    "Waiting on Namu.",
+  ].join("\n");
+  const dry = await postDryRun(cardWithColons, { PATH: process.env.PATH }, "C0123456789");
+  assert.equal(dry.status, 0, dry.stderr);
+  const actions = JSON.parse(dry.stdout).root.blocks.find((block) => block.type === "actions");
+  assert.deepEqual(
+    actions.elements.map((el) => ({ text: el.text.text, value: el.value })),
+    [
+      { text: "짧은 질문 2~3개 먼저", value: "짧은 질문 2~3개 먼저: 계기·소개·거리감을 끌어낸 뒤 초안 작성" },
+      { text: "14:30에 바로 발주", value: "14:30에 바로 발주: 시간 콜론은 유지" },
+      { text: "14:30에 확인만 하기", value: "14:30에 확인만 하기" },
+    ],
+  );
+});

@@ -36,7 +36,7 @@ const simpleNeedles = [
   ["private implementation name", "led" + "Inverted"],
   ["private implementation name", "capsLock" + "ControllerRunning"],
   ["private network product", "Tail" + "scale"],
-];
+].map(([rule, needle]) => [rule, needle.toLowerCase()]);
 
 const slackIdPattern = /\b[CDUA]0[A-Z0-9]{8,10}\b/g;
 const allowedSlackIds = new Set(["C0123456789", "U0123456789", "D0123456789", "A0123456789"]);
@@ -82,19 +82,26 @@ for (const file of trackedFiles()) {
   if (text === null) continue;
   scanned += 1;
   const sanitized = sanitizedForNeedles(text);
+  const folded = sanitized.toLowerCase();
+  const candidates = simpleNeedles.filter(([, needle]) => folded.includes(needle));
+  const checkIds = /[CDUA]0/.test(sanitized);
+  if (!candidates.length && !checkIds && !sanitized.includes("@")) continue;
   const lines = sanitized.split(/\r?\n/);
   lines.forEach((line, index) => {
-    const lower = line.toLowerCase();
-    for (const [rule, needle] of simpleNeedles) {
-      if (lower.includes(needle.toLowerCase())) {
+    const lower = candidates.length ? line.toLowerCase() : "";
+    for (const [rule, needle] of candidates) {
+      if (lower.includes(needle)) {
         hits.push({ file, line: index + 1, rule, excerpt: line.trim().slice(0, 160) });
       }
     }
-    for (const match of line.matchAll(slackIdPattern)) {
-      if (!allowedSlackIds.has(match[0])) {
-        hits.push({ file, line: index + 1, rule: `slack id ${match[0]}`, excerpt: line.trim().slice(0, 160) });
+    if (checkIds) {
+      for (const match of line.matchAll(slackIdPattern)) {
+        if (!allowedSlackIds.has(match[0])) {
+          hits.push({ file, line: index + 1, rule: `slack id ${match[0]}`, excerpt: line.trim().slice(0, 160) });
+        }
       }
     }
+    if (!line.includes("@")) return;
     for (const match of line.matchAll(emailPattern)) {
       if (!emailAllowed(match[1])) {
         hits.push({ file, line: index + 1, rule: `email ${match[0]}`, excerpt: line.trim().slice(0, 160) });

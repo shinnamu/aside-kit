@@ -8,12 +8,13 @@ import { ensureStateDir, resolveStateDir } from "./state-dir.mjs";
 import { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId } from "./owner.mjs";
 import { api } from "./api.mjs";
 import { setAgentStatus } from "./stream.mjs";
-import { unbutton, selectedNote } from "./unbutton.mjs";
+import { unbutton, selectedNote, shortChoiceLabel } from "./unbutton.mjs";
 import { listAsks } from "./asks.mjs";
 import { createGateInternal, haltOnStop, scrubText, sha256 } from "./trace.mjs";
 import { isValidResponseUrl } from "./gate.mjs";
 import { renderClosed } from "./render.mjs";
 import { createCards } from "./cards.mjs";
+import { isTrackedThread, touchThread } from "./threads.mjs";
 
 export { actorId, allowAnyUser, isOwner, ownerConfigured, ownerId };
 export { api };
@@ -21,12 +22,14 @@ export { api };
 export const MAX_WS_FRAME_BYTES = 4 * 1024 * 1024;
 export const QUEUE_MAX_BYTES = 1024 * 1024;
 export const DEFAULT_WS_IDLE_TIMEOUT_MS = 60000;
+const DEFAULT_NATIVE_WS_IDLE_TIMEOUT_MS = 1800000;
 export const HANDLED_TTL_MS = 30000;
 const handled = new Map();
 
-export function wsIdleTimeoutMs(env = process.env) {
+export function wsIdleTimeoutMs(env = process.env, { hasFrameEvents = true } = {}) {
   const raw = Number(env.SLACK_WS_IDLE_TIMEOUT_MS);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_WS_IDLE_TIMEOUT_MS;
+  if (Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  return hasFrameEvents ? DEFAULT_WS_IDLE_TIMEOUT_MS : DEFAULT_NATIVE_WS_IDLE_TIMEOUT_MS;
 }
 
 export function createInactivityWatchdog(onIdle, timeoutMs = wsIdleTimeoutMs()) {
@@ -293,12 +296,30 @@ export const statusTextFor = (kind) => process.env.STATUS_TEXT || (kind === "dm"
 
 export const triggerTextFor = (label) => `[Button] Handle the selected option "${label}".`;
 
+export function stripBotMention(text) {
+  return String(text ?? "").replace(/^(?:\s*<@U[A-Z0-9]+(?:\|[^>\s]+)?>\s*:?\s*)+/, "").trim();
+}
+
 export function buildButtonPrompt({ channel, ts, thread, label, text = "" }) {
   return `[Button] The user pressed "${label}" on a Slack message (channel ${channel}, ts ${ts}, thread slack:${channel}:${thread}). Original message: ${text.slice(0, 800)}\n\nPost the result as a reply in the original thread (slack:${channel}:${thread}), not as a new top-level message. The user is waiting in that thread.`;
 }
 
 export function buildDmPrompt({ channel, ts, thread, text = "", files = "", parent = "" }) {
   return `[DM] The user wrote in the Slack app DM (channel ${channel}, ts ${ts}, thread slack:${channel}:${thread}): "${text.slice(0, 2000)}"${files ? ` (attachments: ${files})` : ""}${parent ? `\nParent message: ${parent.slice(0, 1500)}` : ""}\n\nReply in this thread (slack:${channel}:${thread}). The user is waiting there.`;
+}
+
+export function buildMentionPrompt({ channel, ts, thread, text = "", files = "", parent = "" }) {
+  return `[Mention] The user mentioned you in a Slack channel (channel ${channel}, ts ${ts}, thread slack:${channel}:${thread}): "${text.slice(0, 2000)}"${files ? ` (attachments: ${files})` : ""}${parent ? `\nParent message: ${parent.slice(0, 1500)}` : ""}\n\nReply in this thread (slack:${channel}:${thread}). The user is waiting there.`;
+}
+
+export function buildThreadPrompt({ channel, ts, thread, text = "", files = "", parent = "" }) {
+  return `[Thread] The user replied in a tracked Slack thread (channel ${channel}, ts ${ts}, thread slack:${channel}:${thread}): "${text.slice(0, 2000)}"${files ? ` (attachments: ${files})` : ""}${parent ? `\nParent message: ${parent.slice(0, 1500)}` : ""}\n\nReply in this thread (slack:${channel}:${thread}). The user is waiting there.`;
+}
+
+export function buildReactionPrompt({ channel, ts, thread, reaction, itemText = "" }) {
+  const cleanReaction = String(reaction || "").replace(/^:|:$/g, "").trim();
+  const excerpt = String(itemText || "").slice(0, 800);
+  return `[Reaction] The user reacted with :${cleanReaction}: on a Slack message (channel ${channel}, ts ${ts}, thread slack:${channel}:${thread}).${excerpt ? `\nTarget message: ${excerpt}` : ""}\n\nRespond in this thread (slack:${channel}:${thread}) if appropriate, or acknowledge with a reaction.`;
 }
 
 export function splitCommandLine(input) {
@@ -475,17 +496,26 @@ export async function setThreadStatus(apiFn, token, channel, thread, status, log
 
 export const agentSessionsEnabled = (env = process.env) => env.SLACK_AGENT_SESSIONS === "1";
 
+export const statusBarEnabled = (env = process.env) => env.SLACK_STATUS_BAR !== "0";
+
+export const traceAnchorEnabled = (env = process.env) => env.SLACK_TRACE_ANCHOR === "1";
+
+const TRAILING_WAITING_RE = /(?:\r?\n)+\s*Waiting on(?: [^\n.]+)?\.\s*$/;
+
 export async function markProcessing({ token, channel, thread, kind = "dm", title = "", env = process.env, apiFn = api, logFn = log }) {
+  if (!statusBarEnabled(env)) {
+    return { ok: true, mode: "disabled" };
+  }
   if (agentSessionsEnabled(env)) {
     return setAgentStatus({ token, channel, thread, status: "processing", title, api: apiFn, log: logFn });
   }
   return { ok: await setThreadStatus(apiFn, token, channel, thread, statusTextFor(kind), logFn), mode: "assistant.threads" };
 }
 
-export async function autoUnbuttonOnReply({ gate, user = "", channel, thread, text = "", stateDir = defaultStateDir(), apiFn = api, token, logFn = log, now = new Date() } = {}) {
+export async function autoUnbuttonOnReply({ gate, user = "", channel, thread, text = "", stateDir = defaultStateDir(), apiFn = api, token, logFn = log, now = new Date(), env = process.env } = {}) {
   if (!channel || !thread) return { cleared: false, reason: "missing-target" };
   if (!gate) return { cleared: false, reason: "missing-gate" };
-  if (!listAsks(stateDir, { channel, thread }).length) return { cleared: false, reason: "no-open-post" };
+  if (!listAsks(stateDir, { channel, thread, limit: 1 }).length) return { cleared: false, reason: "no-open-post" };
   if (!token) return { cleared: false, reason: "missing-token" };
   const said = String(text).replace(/\s+/g, " ").trim();
   const taken = gate.consume({ user, channel, thread, text });
@@ -502,7 +532,7 @@ export async function autoUnbuttonOnReply({ gate, user = "", channel, thread, te
       continue;
     }
     const closed = gate.record("ask.closed", { askId: ask.id, via: "reply", channel: ask.channel, ts: ask.ts, expired: Boolean(ask.expired) });
-    const anchor = (closed?.hash || gate.traceHead()).slice(0, 12);
+    const anchor = traceAnchorEnabled(env) ? (closed?.hash || gate.traceHead()).slice(0, 12) : "";
     try {
       const result = await unbutton({ token, channel: ask.channel, ts: ask.ts, said, record: ask, anchor, stateDir, now, api: apiFn });
       if (!result.ok) {
@@ -595,9 +625,39 @@ export function bindCards(cards) {
   return cards;
 }
 
+function parseChannelMap(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return undefined;
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {}
+    return undefined;
+  }
+  const map = {};
+  for (const part of text.split(",")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim().replace(/^#/, "").toLowerCase();
+    const value = part.slice(idx + 1).trim();
+    if (key && value) map[key] = value;
+  }
+  return Object.keys(map).length ? map : undefined;
+}
+
 export function getCards() {
   if (!boundCards) {
-    boundCards = createCards({ gate: getGate(), api, token: process.env.SLACK_BOT_TOKEN || "", log });
+    boundCards = createCards({
+      gate: getGate(),
+      api,
+      token: process.env.SLACK_BOT_TOKEN || "",
+      log,
+      locale: process.env.ASIDE_PANEL_LOCALE || undefined,
+      routinesDbPath: process.env.ASIDE_STATE_DB || undefined,
+      channelMap: parseChannelMap(process.env.ASIDE_CHANNEL_MAP),
+      edgeCmd: process.env.ASIDE_EDGE_CMD || undefined,
+    });
   }
   return boundCards;
 }
@@ -622,6 +682,7 @@ function receiverContext(deps = {}) {
     logFn: deps.logFn ?? log,
     stateDir: deps.stateDir ?? defaultStateDir(),
     now: deps.now ?? new Date(),
+    env: deps.env ?? process.env,
     fetchFn: deps.fetchFn ?? globalThis.fetch,
   };
 }
@@ -643,6 +704,16 @@ async function noticeHalted(ctx, { channel, thread }) {
     } catch {}
   }
   return true;
+}
+
+function actionDispatchDeps(ctx, deps = {}) {
+  return {
+    gate: ctx.gate,
+    stateDir: ctx.stateDir,
+    ...(deps.cmd !== undefined ? { cmd: deps.cmd } : {}),
+    ...(deps.spawnFn ? { spawnFn: deps.spawnFn } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  };
 }
 
 function closedSource(message, fallback) {
@@ -682,6 +753,8 @@ export async function onBlockActions(payload, deps = {}) {
   }
 
   const label = action.value || action.text?.text || "";
+  const displayLabel = shortChoiceLabel(action.text?.text || label) || label;
+  touchThread(ctx.stateDir, channel, thread, { kind: "button" });
   if (channel.startsWith("D")) void markProcessing({ token, channel, thread, kind: "button", apiFn: ctx.apiFn, logFn });
   const event = {
     kind: "button",
@@ -690,17 +763,19 @@ export async function onBlockActions(payload, deps = {}) {
     thread,
     action: action.action_id || "",
     label,
+    displayLabel,
     user: actorId(payload),
     prompt: buildButtonPrompt({ channel, ts, thread, label, text: message.text || "" }),
   };
-  const routed = await dispatchActionEvent(event, { gate, stateDir: ctx.stateDir });
+  const routed = await dispatchActionEvent(event, actionDispatchDeps(ctx, deps));
   if (routed.route === "halted") return logFn("halted", `${channel} ${thread} "${label}"`);
   logFn(routed.route === "hook" ? "hook" : "held", `${channel} ${thread} "${label}"`);
 
   const closed = gate.record("ask.closed", { askId: verdict.askId, via: "button", channel, ts });
-  const anchor = (closed?.hash || verdict.traceHead).slice(0, 12);
-  const blocks = renderClosed(closedSource(message, label), selectedNote(label, ctx.now, anchor));
-  const update = await ctx.apiFn("chat.update", token, { channel, ts, text: message.text || label, blocks });
+  const anchor = traceAnchorEnabled(ctx.env) ? (closed?.hash || verdict.traceHead).slice(0, 12) : "";
+  const blocks = renderClosed(closedSource(message, displayLabel), selectedNote(displayLabel, ctx.now, anchor));
+  const fallbackText = (message.text || displayLabel).replace(TRAILING_WAITING_RE, "");
+  const update = await ctx.apiFn("chat.update", token, { channel, ts, text: fallbackText || displayLabel, blocks });
   logFn(update?.ok ? "update" : "error", update?.ok ? `${channel} ${ts}` : `chat.update ${update?.error}`);
 }
 
@@ -730,17 +805,77 @@ export async function onSlashCommand(payload, deps = {}) {
   if (!handledCommand) ctx.logFn("ignore", `slash command ${payload.command || "unknown"}`);
 }
 
-export async function onDirectMessage(event, deps = {}) {
+const CHANNEL_MESSAGE_TYPES = new Set(["channel", "group", "mpim"]);
+
+export async function onAppMention(event, deps = {}) {
   const ctx = receiverContext(deps);
   const { gate, logFn, token, apiFn } = ctx;
   if (gate.isHalted()) {
-    logFn("halted", `message ${event?.channel || ""}`);
-    const ownerDm = event?.channel_type === "im" && !event.bot_id && (!event.subtype || event.subtype === "file_share") && gate.isOwner(event.user);
-    if (ownerDm) await noticeHalted(ctx, { channel: event.channel, thread: event.thread_ts || event.ts });
+    logFn("halted", `app_mention ${event?.channel || ""}`);
+    const ownerMention = !event?.bot_id && !event?.bot_profile && gate.isOwner(event?.user);
+    if (ownerMention) await noticeHalted(ctx, { channel: event.channel, thread: event.thread_ts || event.ts });
     return;
   }
-  if (event.channel_type !== "im") return logFn("ignore", `message channel_type=${event.channel_type}`);
-  if (event.bot_id || (event.subtype && event.subtype !== "file_share")) return;
+  if (event?.bot_id || event?.bot_profile) return;
+  if (!ownerAuthorized(event, "app_mention", logFn, gate)) return;
+  const channel = event.channel;
+  const ts = event.ts;
+  const thread = event.thread_ts || ts;
+  const once = `msg:${channel}:${ts}`;
+  if (handled.has(once)) return logFn("ignore", `redelivery ${once}`);
+  handled.set(once, Date.now());
+  pruneHandledEntries(handled);
+  if (!token) return logFn("error", "SLACK_BOT_TOKEN missing");
+  const cleanText = stripBotMention(event.text || "");
+  touchThread(ctx.stateDir, channel, thread, { kind: "mention" });
+  if (event.thread_ts) {
+    await autoUnbuttonOnReply({ gate, user: event.user, channel, thread: event.thread_ts, text: cleanText || (event.text || ""), stateDir: ctx.stateDir, apiFn, token, logFn, now: ctx.now, env: ctx.env })
+      .catch((error) => logFn("error", `auto-unbutton ${error.message}`));
+  }
+  let parent = "";
+  if (event.thread_ts) {
+    const replies = await apiFn("conversations.replies", token, { channel, ts: event.thread_ts, limit: 1 });
+    parent = replies.ok ? (replies.messages?.[0]?.text || "") : "";
+    if (!replies.ok) logFn("error", `conversations.replies ${replies.error}`);
+  }
+  const files = (event.files || []).map((file) => file.name || file.id).join(", ");
+  const actionEvent = {
+    kind: "mention",
+    channel,
+    ts,
+    thread,
+    action: "",
+    label: cleanText,
+    user: event.user,
+    prompt: buildMentionPrompt({ channel, ts, thread, text: cleanText, files, parent }),
+  };
+  const routed = await dispatchActionEvent(actionEvent, actionDispatchDeps(ctx, deps));
+  logFn(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `mention ${channel} ${ts}`);
+}
+
+export async function onDirectMessage(event, deps = {}) {
+  const ctx = receiverContext(deps);
+  const { gate, logFn, token, apiFn } = ctx;
+  const channelType = event?.channel_type;
+  const isDm = channelType === "im";
+  const isChannel = CHANNEL_MESSAGE_TYPES.has(channelType);
+  if (isChannel) {
+    if (!event.thread_ts || !isTrackedThread(ctx.stateDir, event.channel, event.thread_ts)) {
+      return logFn("ignore", `untracked channel message ${event?.channel || ""}`);
+    }
+  }
+  if (gate.isHalted()) {
+    logFn("halted", `message ${event?.channel || ""}`);
+    const ownerMsg = (isDm || isChannel)
+      && !event.bot_id
+      && !event.bot_profile
+      && (!event.subtype || event.subtype === "file_share")
+      && gate.isOwner(event.user);
+    if (ownerMsg) await noticeHalted(ctx, { channel: event.channel, thread: event.thread_ts || event.ts });
+    return;
+  }
+  if (!isDm && !isChannel) return logFn("ignore", `message channel_type=${channelType}`);
+  if (event.bot_id || event.bot_profile || (event.subtype && event.subtype !== "file_share")) return;
   if (!ownerAuthorized(event, "message", logFn, gate)) return;
   const channel = event.channel;
   const ts = event.ts;
@@ -750,11 +885,15 @@ export async function onDirectMessage(event, deps = {}) {
   handled.set(once, Date.now());
   pruneHandledEntries(handled);
   if (!token) return logFn("error", "SLACK_BOT_TOKEN missing");
+  const kind = isDm ? "dm" : "thread";
+  const rawText = event.text || "";
+  const cleanText = isDm ? rawText : stripBotMention(rawText);
+  touchThread(ctx.stateDir, channel, thread, { kind });
   if (event.thread_ts) {
-    void autoUnbuttonOnReply({ gate, user: event.user, channel, thread: event.thread_ts, text: event.text || "", stateDir: ctx.stateDir, apiFn, token, logFn, now: ctx.now })
+    await autoUnbuttonOnReply({ gate, user: event.user, channel, thread: event.thread_ts, text: cleanText || rawText, stateDir: ctx.stateDir, apiFn, token, logFn, now: ctx.now, env: ctx.env })
       .catch((error) => logFn("error", `auto-unbutton ${error.message}`));
   }
-  void markProcessing({ token, channel, thread, kind: "dm", apiFn, logFn });
+  if (isDm) void markProcessing({ token, channel, thread, kind: "dm", apiFn, logFn });
 
   let parent = "";
   if (event.thread_ts) {
@@ -764,29 +903,85 @@ export async function onDirectMessage(event, deps = {}) {
   }
   const files = (event.files || []).map((file) => file.name || file.id).join(", ");
   const actionEvent = {
-    kind: "dm",
+    kind,
     channel,
     ts,
     thread,
     action: "",
-    label: event.text || "",
+    label: cleanText,
     user: event.user,
-    prompt: buildDmPrompt({ channel, ts, thread, text: event.text || "", files, parent }),
+    prompt: isDm
+      ? buildDmPrompt({ channel, ts, thread, text: rawText, files, parent })
+      : buildThreadPrompt({ channel, ts, thread, text: cleanText, files, parent }),
   };
-  const routed = await dispatchActionEvent(actionEvent, { gate, stateDir: ctx.stateDir });
-  logFn(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `dm ${channel} ${ts}`);
+  const routed = await dispatchActionEvent(actionEvent, actionDispatchDeps(ctx, deps));
+  logFn(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `${kind} ${channel} ${ts}`);
 }
 
 export async function onHomeOpened(event, deps = {}) {
   const ctx = receiverContext(deps);
   if (!ownerAuthorized(event, "app_home_opened", ctx.logFn, ctx.gate)) return;
   ctx.logFn("home", `${event.user || "unknown"} tab=${event.tab || "unknown"}`);
+  if (event?.tab === "home") await getCards().dispatchEvent(event, {});
+}
+
+export async function onReactionAdded(event, deps = {}) {
+  const ctx = receiverContext(deps);
+  const { gate, logFn, token, apiFn } = ctx;
+  if (event?.item?.type !== "message") return;
+  const channel = String(event.item.channel || "").trim();
+  const itemTs = String(event.item.ts || "").trim();
+  const reaction = String(event.reaction || "").replace(/^:|:$/g, "").trim();
+  if (!channel || !itemTs || !reaction) return;
+  if (gate.isHalted()) {
+    logFn("halted", `reaction_added ${channel} ${itemTs} :${reaction}:`);
+    return;
+  }
+  if (!ownerAuthorized(event, "reaction_added", logFn, gate)) return;
+  const isDm = channel.startsWith("D");
+  if (!token) return logFn("error", "SLACK_BOT_TOKEN missing");
+
+  let thread = itemTs;
+  let itemText = "";
+  const replies = await apiFn("conversations.replies", token, { channel, ts: itemTs, limit: 1 });
+  if (replies?.ok && replies.messages?.[0]) {
+    const target = replies.messages[0];
+    thread = target.thread_ts || itemTs;
+    itemText = String(target.text || "");
+  } else if (replies && !replies.ok) {
+    logFn("error", `conversations.replies ${replies.error}`);
+  }
+
+  if (!isDm && !isTrackedThread(ctx.stateDir, channel, thread)) {
+    return logFn("ignore", `untracked reaction ${channel} ${thread} :${reaction}:`);
+  }
+
+  const once = `react:${channel}:${itemTs}:${reaction}`;
+  if (handled.has(once)) return logFn("ignore", `redelivery ${once}`);
+  handled.set(once, Date.now());
+  pruneHandledEntries(handled);
+
+  touchThread(ctx.stateDir, channel, thread, { kind: "reaction" });
+  const actionEvent = {
+    kind: "reaction",
+    channel,
+    ts: itemTs,
+    thread,
+    action: reaction,
+    label: reaction,
+    user: event.user,
+    prompt: buildReactionPrompt({ channel, ts: itemTs, thread, reaction, itemText }),
+  };
+  const routed = await dispatchActionEvent(actionEvent, actionDispatchDeps(ctx, deps));
+  logFn(routed.route === "hook" ? "hook" : routed.route === "halted" ? "halted" : "held", `reaction ${channel} ${itemTs} :${reaction}:`);
 }
 
 export const EVENT_ROUTES = Object.freeze({
   app_home_opened: Object.freeze({ subscription: "app_home_opened", handle: onHomeOpened, label: "home" }),
+  app_mention: Object.freeze({ subscription: "app_mention", handle: onAppMention, label: "mention" }),
   agent_session_stopped: Object.freeze({ subscription: "agent_session_stopped", handle: onAgentSessionStopped, label: "stop" }),
   message: Object.freeze({ subscription: "message.im", handle: onDirectMessage, label: "dm" }),
+  reaction_added: Object.freeze({ subscription: "reaction_added", handle: onReactionAdded, label: "reaction" }),
 });
 export const EVENT_SUBSCRIPTIONS = Object.freeze(Object.values(EVENT_ROUTES).map((route) => route.subscription));
 
@@ -813,7 +1008,7 @@ function connect() {
     const socket = new SocketImplementation(url);
     let reopened = false;
     let stableTimer = null;
-    const idleMs = wsIdleTimeoutMs();
+    const idleMs = wsIdleTimeoutMs(process.env, { hasFrameEvents: socket instanceof MiniWebSocket });
     const watchdog = createInactivityWatchdog(() => {
       log("watchdog", `no frame for ${idleMs}ms; closing socket`);
       try { socket.close(); } catch {}

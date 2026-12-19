@@ -37,7 +37,7 @@ export function readAsk(stateDir, id) {
   return isAskId(id) ? readRecord(fileFor(postsDir(stateDir), id)) : null;
 }
 
-export function listAsks(stateDir, { done = false, channel, ts, thread } = {}) {
+export function listAsks(stateDir, { done = false, channel, ts, thread, limit = Infinity } = {}) {
   const dir = done ? doneDir(stateDir) : postsDir(stateDir);
   let names;
   try {
@@ -54,6 +54,7 @@ export function listAsks(stateDir, { done = false, channel, ts, thread } = {}) {
     if (ts !== undefined && record.ts !== ts) continue;
     if (thread !== undefined && record.thread_ts !== thread && record.ts !== thread) continue;
     found.push(record);
+    if (found.length >= limit) break;
   }
   return found;
 }

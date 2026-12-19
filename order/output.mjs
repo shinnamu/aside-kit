@@ -17,12 +17,13 @@ const HEADER_SHAPED = /^\*\*[^*\n]+\s\/\s[^*\n]+\*\*$/;
 const OWNER_SHAPE = /^[a-z][a-z0-9_.-]*(?:\/[a-z0-9_.-]+)?$/;
 const CODE_SPANS = /```[\s\S]*?```|`[^`]*`/g;
 const RECOMMENDATION_PATTERNS = [
+  /^>\s*이유:\s*(\d+)번/,
   /^\**추천은\s*(\d+)번/,
   /^\**recommend(?:ed|ation)?\s*:?\s*(?:option\s*)?(\d+)\b\s*:?/i,
 ];
 
 const toText = (value) => String(value ?? "").replace(/\r\n/g, "\n");
-const codePoints = (value) => [...value];
+const pointLength = (value) => /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(value) ? [...value].length : value.length;
 
 function fail(rule, message, Type = Error) {
   const error = new Type(message);
@@ -32,11 +33,12 @@ function fail(rule, message, Type = Error) {
 }
 
 function unescapeLineBreaks(raw) {
+  if (!raw.includes("\\n")) return raw.trim();
   return String(raw ?? "").replace(/(```[\s\S]*?```|`[^`]*`)|\\n/g, (match, code) => (code ? code : "\n")).trim();
 }
 
 function visibleLength(text) {
-  return codePoints(toText(text).replace(MARKDOWN_LINK, "$1").trim()).length;
+  return pointLength(toText(text).replace(MARKDOWN_LINK, "$1").trim());
 }
 
 export function parseHeader(text) {
@@ -47,7 +49,7 @@ export function parseHeader(text) {
   if (!match) return null;
   const owner = match[1];
   const task = match[2].replace(/\s+/g, " ").trim();
-  const taskLen = codePoints(task).length;
+  const taskLen = pointLength(task);
   if (taskLen < OUTPUT_LIMITS.TASK_MIN_CHARS || taskLen > OUTPUT_LIMITS.TASK_MAX_CHARS) return null;
   const rest = lines.slice(index + 1);
   const next = rest.find((line) => line.trim().length > 0);
@@ -59,7 +61,7 @@ export function formatHeader(owner, task) {
   const cleanOwner = String(owner ?? "").trim();
   const cleanTask = String(task ?? "").replace(/\s+/g, " ").trim();
   if (!OWNER_SHAPE.test(cleanOwner)) throw new TypeError("formatHeader: owner must be lowercase letters, digits, . _ - and at most one /");
-  const cleanTaskLen = codePoints(cleanTask).length;
+  const cleanTaskLen = pointLength(cleanTask);
   if (cleanTaskLen < OUTPUT_LIMITS.TASK_MIN_CHARS || cleanTaskLen > OUTPUT_LIMITS.TASK_MAX_CHARS || cleanTask.includes("*")) {
     throw new TypeError("formatHeader: task must be 2 to 40 characters without asterisks");
   }
@@ -86,20 +88,70 @@ function recommendationNumber(line) {
   return null;
 }
 
+function isValidChoiceBlock(block) {
+  return (
+    block.length >= OUTPUT_LIMITS.MIN_CHOICES &&
+    block.length <= OUTPUT_LIMITS.MAX_CHOICES &&
+    block[0].number === 1 &&
+    block.every((item, idx) => item.number === idx + 1)
+  );
+}
+
 function extractChoices(text) {
-  const lines = String(text ?? "").split("\n");
+  const lines = toText(text).split("\n");
   const at = lines.findIndex((line) => recommendationNumber(line) !== null);
-  if (at === -1) return null;
-  const recommended = recommendationNumber(lines[at]);
-  const found = [];
-  for (const line of lines.slice(0, at).reverse()) {
-    const stripped = line.trim();
-    if (!stripped) continue;
-    const match = /^(\d+)\.\s+\S/.exec(stripped);
-    if (!match) break;
-    found.push({ number: Number(match[1]), label: stripped });
+  let recommended = null;
+  let found = [];
+  if (at !== -1) {
+    recommended = recommendationNumber(lines[at]);
+    for (const line of lines.slice(0, at).reverse()) {
+      const stripped = line.trim();
+      if (!stripped) continue;
+      const match = /^(\d+)\.\s+\S/.exec(stripped);
+      if (!match) break;
+      found.push({ number: Number(match[1]), label: stripped });
+    }
+    found.reverse();
+  } else {
+    let current = [];
+    let lastNeutral = null;
+    let inFence = false;
+    const flush = () => {
+      if (!current.length) return false;
+      const hit = current.find((item) => /\((?:추천|recommended)\)/i.test(item.label));
+      if (hit) {
+        found = current;
+        recommended = hit.number;
+        return true;
+      }
+      if (isValidChoiceBlock(current)) lastNeutral = current;
+      current = [];
+      return false;
+    };
+    for (const line of lines) {
+      if (FENCE_LINE.test(line)) {
+        inFence = !inFence;
+        if (flush()) break;
+        continue;
+      }
+      if (inFence) continue;
+      const stripped = line.trim();
+      const match = /^(\d+)\.\s+\S/.exec(stripped);
+      if (match) {
+        current.push({ number: Number(match[1]), label: stripped });
+      } else if (stripped) {
+        if (flush()) break;
+      }
+    }
+    if (!found.length) flush();
+    if (found.length) {
+      return isValidChoiceBlock(found) ? { choices: found, recommended } : null;
+    }
+    if (parseClosing(text)?.kind === "waiting" && lastNeutral) {
+      return { choices: lastNeutral, recommended: null };
+    }
+    return null;
   }
-  found.reverse();
   if (!found.length || found[0].number !== 1) return null;
   if (found.length < OUTPUT_LIMITS.MIN_CHOICES) {
     throw fail("too_few_choices", "button choices need at least two numbered lines; put each choice on its own line", RangeError);
@@ -111,6 +163,7 @@ function extractChoices(text) {
 }
 
 function splitOutsideFences(raw) {
+  if (!raw.includes(THREAD_MARKER)) return { splitSeen: false, parts: raw.trim() ? [raw.trim()] : [] };
   const sections = [];
   let current = [];
   let inFence = false;
@@ -146,6 +199,8 @@ function splitThread(text) {
 }
 
 function withHeaderGap(root) {
+  const first = root.indexOf("\n");
+  if (first < 0 || root[first + 1] === "\n") return root;
   const lines = root.split("\n");
   if (lines.length > 1 && lines[1].trim()) lines.splice(1, 0, "");
   return lines.join("\n");
@@ -171,14 +226,13 @@ function commonErrors(part, flag) {
   }
 }
 
-function checkParts({ root, replies }, { maxRoot = OUTPUT_LIMITS.MAX_ROOT_CHARS, requireHeader = true, requireClosing = true, allowLong = false } = {}, seed = []) {
+function checkParts({ root, replies, header = parseHeader(root) }, { maxRoot = OUTPUT_LIMITS.MAX_ROOT_CHARS, requireHeader = true, requireClosing = true, allowLong = false } = {}, seed = []) {
   const errors = [...seed];
   const warnings = [];
   const flagIn = (list) => (code, message) => list.push({ code, message });
   const flag = flagIn(errors);
 
   if (!root) flag("empty", "message body is empty");
-  const header = parseHeader(root);
   if (requireHeader && !header) flag("missing_header", "first line must be **owner / task**");
   commonErrors(root, flag);
 
@@ -223,9 +277,13 @@ export function validateOutput(text, options = {}) {
     root = raw;
   }
   root = unescapeLineBreaks(root);
-  if (parseHeader(root) !== null) root = withHeaderGap(root);
+  const header = parseHeader(root);
+  if (header && !header.blankAfter) {
+    root = withHeaderGap(root);
+    header.blankAfter = true;
+  }
   replies = replies.map(unescapeLineBreaks);
-  return checkParts({ root, replies }, options, seed);
+  return checkParts({ root, replies, header }, options, seed);
 }
 
 const composed = new WeakSet();

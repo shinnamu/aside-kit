@@ -180,7 +180,9 @@ test("inactivity watchdog fires without reset, and reset or stop prevent it", as
 
 test("wsIdleTimeoutMs honors SLACK_WS_IDLE_TIMEOUT_MS and falls back to 60 seconds", () => {
   assert.equal(receiverModule.wsIdleTimeoutMs({}), 60000);
+  assert.equal(receiverModule.wsIdleTimeoutMs({}, { hasFrameEvents: false }), 1800000);
   assert.equal(receiverModule.wsIdleTimeoutMs({ SLACK_WS_IDLE_TIMEOUT_MS: "5000" }), 5000);
+  assert.equal(receiverModule.wsIdleTimeoutMs({ SLACK_WS_IDLE_TIMEOUT_MS: "5000" }, { hasFrameEvents: false }), 5000);
   assert.equal(receiverModule.wsIdleTimeoutMs({ SLACK_WS_IDLE_TIMEOUT_MS: "bogus" }), 60000);
   assert.equal(receiverModule.wsIdleTimeoutMs({ SLACK_WS_IDLE_TIMEOUT_MS: "-5" }), 60000);
 });
@@ -188,13 +190,14 @@ test("wsIdleTimeoutMs honors SLACK_WS_IDLE_TIMEOUT_MS and falls back to 60 secon
 test("unbutton imports and rebuilds a closed message", () => {
   assert.equal(typeof unbuttonModule.unbutton, "function");
   const note = unbuttonModule.noteFor("직접 답함", new Date(2026, 0, 2, 3, 4));
-  assert.match(note, /Replied in text/);
+  assert.match(note, /^Replied "직접 답함" · 03:04$/);
   const blocks = renderModule.renderClosed([
-    { type: "markdown", text: "본문" },
+    { type: "markdown", text: "본문\n\nWaiting on Namu." },
     { type: "actions", elements: [] },
     { type: "context", block_id: "mention", elements: [] },
   ], note);
   assert.equal(blocks[0].type, "markdown");
+  assert.equal(blocks[0].text, "본문");
   assert.equal(blocks.some((block) => block.type === "actions"), false);
   assert.equal(blocks.at(-1).type, "context");
 });
@@ -238,7 +241,7 @@ test("the kit contains no personal identifiers, local absolute home paths or key
   const files = [];
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (["node_modules", ".git", ".scratch", "com.asidepulse.daemon.plist"].includes(entry.name)) continue;
+      if (["node_modules", ".git", ".scratch"].includes(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile() && statSync(full).size < 1024 * 1024) files.push(full);

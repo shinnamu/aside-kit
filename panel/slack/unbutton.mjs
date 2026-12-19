@@ -17,14 +17,32 @@ const truncatePoints = (value, max, ellipsis = false) => {
 const pad = (number) => String(number).padStart(2, "0");
 const clock = (now) => `${pad(now.getHours())}:${pad(now.getMinutes())}`;
 const anchorSuffix = (anchor) => (anchor ? ` · trace ${anchor}` : "");
+const TRAILING_WAITING_RE = /(?:\r?\n)+\s*Waiting on(?: [^\n.]+)?\.\s*$/;
+
+export function shortChoiceLabel(label = "") {
+  const clean = String(label ?? "")
+    .replace(/^\d+\.\s+/, "")
+    .replace(/\*\*/g, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+  const match = /^(.+?)(?::\s+|：\s*)\S/.exec(clean);
+  if (match) {
+    const head = match[1].trim();
+    if (head && !/https?$/i.test(head)) return head;
+  }
+  return clean;
+}
 
 export function selectedNote(label = "", now = new Date(), anchor = "") {
-  return `Selected "${truncatePoints(label, 60)}" at ${clock(now)}${anchorSuffix(anchor)}`;
+  const short = shortChoiceLabel(label) || String(label ?? "");
+  return `Selected "${truncatePoints(short, 60)}" · ${clock(now)}${anchorSuffix(anchor)}`;
 }
 
 export function noteFor(said = "", now = new Date(), anchor = "") {
   const text = String(said);
-  return `${text ? `Replied in text "${truncatePoints(text, 40)}"` : "Replied in text"} at ${clock(now)}${anchorSuffix(anchor)}`;
+  return `${text ? `Replied "${truncatePoints(text, 40)}"` : "Replied"} · ${clock(now)}${anchorSuffix(anchor)}`;
 }
 
 export function defaultStateDir(env = process.env) {
@@ -59,7 +77,8 @@ export async function unbutton({ token, channel, ts, said = "", body = "", state
   const note = noteFor(said, now, anchor);
   const source = message.blocks?.length ? message.blocks : [{ type: "markdown", text: message.text || "" }];
   const blocks = renderClosed(source, note);
-  const update = await apiFn("chat.update", token, { channel, ts, text: message.text || note, blocks });
+  const fallbackText = (message.text || note).replace(TRAILING_WAITING_RE, "");
+  const update = await apiFn("chat.update", token, { channel, ts, text: fallbackText || note, blocks });
   if (!update?.ok) return { ok: false, error: update?.error || "chat.update failed" };
   return { ok: true, mode: "updated", note, blocks, response: update };
 }

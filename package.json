@@ -14,7 +14,6 @@
   },
   "exports": {
     "./order/output": "./order/output.mjs",
-    "./pulse/contract": "./pulse/contract.mjs",
     "./panel/slack/render": "./panel/slack/render.mjs",
     "./panel/slack/gate": "./panel/slack/gate.mjs",
     "./panel/slack/stream": "./panel/slack/stream.mjs",
@@ -22,12 +21,12 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "npm run test:order && npm run test:pulse && npm run test:panel && npm run test:public",
-    "test:pulse": "node --test tests/pulse/*.test.mjs",
+    "test": "node tools/test.mjs test:order test:panel test:magpie test:public",
     "test:public": "node --test tests/public-api.test.mjs",
     "check:privacy": "node tools/privacy-gate.mjs",
     "check:syntax": "node tools/check-syntax.mjs",
     "test:order": "node --test tests/order/*.test.mjs",
-    "test:panel": "node --test tests/panel/*.test.mjs"
+    "test:panel": "node --test tests/panel/*.test.mjs",
+    "test:magpie": "node --test tests/magpie/*.test.mjs"
   }
 }

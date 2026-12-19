@@ -16,7 +16,8 @@ npm run test:panel
 
 ## 파일 구성
 
-- `apps/`: 역할별로 나눈 4개 앱(`agent`, `browser`, `routines`, `pulse`)의 최소 권한 Slack manifest(`*.yaml`)와 SVG 아이콘(`*.svg`)입니다.
+- `apps/`: 역할별로 나눈 4개 앱(`agent`, `agents`, `browser`, `routines`)의 최소 권한 Slack manifest(`*.yaml`)와 SVG 아이콘(`*.svg`)입니다.
+- `agents.mjs`: `Agents` 결재함용 발신자 레지스트리(`<stateDir>/agents.json` 또는 `SLACK_AGENTS_CONFIG`)에서 `SLACK_AGENT` 키를 `username`·`icon_url`·`icon_emoji`로 해석합니다.
 - `cli/slack.mjs`: post/edit/stream/state-dir 구현체입니다. Node 표준 라이브러리만 사용하며, 검사는 `order/output.mjs`의 `validateOutput`이 합니다.
 - `cli/post.sh`, `cli/edit.sh`: `slack.mjs`를 부르는 얇은 wrapper입니다.
 - `receiver.mjs`: Socket Mode 상주 수신기입니다. 버튼, DM, slash command, modal submission을 받아 명령 훅이나 카드로 전달합니다.
@@ -49,12 +50,12 @@ set -a; . ./.env; set +a
 
 ### 4개 앱 manifest와 아이콘
 
-| 앱 | Manifest | 아이콘 | 역할 요약 |
+| 아이콘 | 앱 | Manifest | 역할 요약 |
 | --- | --- | --- | --- |
-| Agent | `apps/agent.yaml` | `apps/agent.svg` | 일반/복합 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
-| Browser | `apps/browser.yaml` | `apps/browser.svg` | URL/탭/캡처 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
-| Routines | `apps/routines.yaml` | `apps/routines.svg` | 정기 보고 DM, Agent Sessions, `agent_session_stopped`, App Home 루틴 목록, `/routines [ls\|status]` slash command |
-| Pulse | `apps/pulse.yaml` | `apps/pulse.svg` | 1-bit 신호 전용 App Home(`messages_tab_enabled: false`, `app_home_opened`만 구독). 홈에 띄울 내용은 직접 `views.publish`로 올립니다(수신기는 이벤트를 기록만 합니다). |
+| <img src="./apps/agent.svg" width="24" height="24" alt="Agent 아이콘"> | Agent | `apps/agent.yaml` | 일반/복합 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
+| <img src="./apps/agents.svg" width="24" height="24" alt="Agents 아이콘"> | Agents | `apps/agents.yaml` | 외부 에이전트 원격 승인·핸드오프 결재함(`chat:write`, `chat:write.customize`, Socket Mode, Interactivity, `home_tab_enabled: false`) |
+| <img src="./apps/browser.svg" width="24" height="24" alt="Browser 아이콘"> | Browser | `apps/browser.yaml` | URL/탭/캡처 DM, Agent Sessions, `agent_session_stopped`, Interactivity |
+| <img src="./apps/routines.svg" width="24" height="24" alt="Routines 아이콘"> | Routines | `apps/routines.yaml` | 정기 보고 DM, Agent Sessions, `agent_session_stopped`, App Home 루틴 목록(+ 선택적 읽기 전용 Edge 섹션), `/routines [ls\|status]` |
 
 ## 소유자 검사는 fail-closed입니다
 
@@ -89,6 +90,37 @@ printf '1. 지금 하기\n2. 나중에 하기\n추천은 2번: 더 안전합니�
 
 `MENTION='직접 승인할 일'`을 설정하면 `SLACK_OWNER_ID` 사용자를 멘션합니다. `SLACK_OWNER_ID`가 없으면 멘션 글은 실패하므로 알림 누락을 줄일 수 있습니다.
 
+## Agents 결재함 (`SLACK_AGENT`, `SLACK_BUTTONS`, `agents.json`)
+
+Agents는 여러 에이전트의 요청을 Slack 채널에 모읍니다. 별도의 앱 홈은 없습니다. `chat:write.customize` 권한으로 카드마다 발신자 이름과 아이콘을 표시합니다. 이 표시는 발신자 인증을 대신하지 않습니다.
+
+상태 디렉터리에 `agents.json`(또는 `SLACK_AGENTS_CONFIG` 경로)을 두고 에이전트별 `name`(또는 `username`)과 `https://` `icon_url`(또는 `icon_emoji`)을 등록합니다.
+
+```json
+{
+  "agents": {
+    "helper": {
+      "name": "Helper",
+      "icon_url": "https://example.com/icons/helper.png"
+    }
+  }
+}
+```
+
+글을 올릴 때 `SLACK_AGENT`로 발신자를 고르고, 번호 선택지 대신 독립 버튼이 필요하면 `SLACK_BUTTONS`(쉼표 구분 문자열 `"*Run,Hold"` 또는 `[{ "label": "Run", "primary": true }, "Hold"]` JSON 배열, 1~5개, `*` 접두사가 primary)를 넘깁니다.
+
+```bash
+state=$(mktemp -d)
+printf '%s\n' '{"agents":{"helper":{"name":"Helper"}}}' > "$state/agents.json"
+printf '**초안 검토**\n- 맥락: 초안을 다 썼습니다.\n- 할 일: 검토를 시작할지 정해주세요.\n' \
+  | ASIDE_PANEL_STATE_DIR="$state" SLACK_AGENT=helper SLACK_BUTTONS='*Run,Hold' \
+    ./cli/post.sh --dry-run C0123456789
+```
+
+이 예제는 Slack에 글을 올리지 않습니다. 실제로 사용할 때는 앱을 채널에 초대하고, 발신기와 수신기가 같은 상태 폴더를 쓰도록 설정하세요. `Run`과 `Hold`는 버튼 이름입니다. 클릭했을 때 할 일은 `ON_ACTION_CMD`에서 정합니다.
+
+`magpie/entry-slack-thread/slack-thread.hooks.ts`는 스레드 문맥을 읽을 때 `bot_profile.name`보다 `chat:write.customize`로 찍힌 `username`을 우선 사용해 어떤 에이전트가 올린 카드인지 그대로 보존합니다.
+
 ## 번호 선택지 버튼
 
 번호 선택지 바로 아래에 `추천은 N번:` 또는 `Recommendation: option N:`을 쓰면 버튼이 생깁니다.
@@ -121,7 +153,7 @@ export ON_ACTION_CMD='aside session queue SESSION_ID {prompt}'
 
 slash command와 `choice_`가 아닌 버튼 action, modal submission은 카드로 갑니다. 카드는 항상 켜져 있습니다. 내장 카드는 `plan`(스트리밍 계획의 피드백 버튼), `table`(표 블록), `routines`입니다. 사용자 카드는 `{ id, onSlashCommand, onAction, onViewSubmission, onEvent }` 모양으로 `createCards({ cards })`에 전달합니다. 카드가 던지면 기록하고 건너뛰며, 멈춘 게이트나 소유자 아닌 행위자의 전달은 모두 거절됩니다.
 
-`/routines ls`와 `/routines status`는 로컬 Pulse 데몬의 `GET /v1/routines`를 읽어 목록을 보여 줍니다. 읽기 전용이고, 데몬이 꺼져 있으면 꺼져 있다고 정직하게 답합니다.
+`/routines ls`와 `/routines status`는 로컬 Aside `state.db`를 읽기 전용으로 조회해 루틴 목록과 실행 기록을 보여 줍니다. DB가 없거나 열 수 없으면 그 상태를 정직하게 답합니다.
 
 ## 스트리밍 답변
 
@@ -139,11 +171,11 @@ actions 버튼이 필요한 메시지는 스트리밍 대신 `chat.postMessage`�
 
 본문을 stdin으로 주지 않으면 상태 디렉터리에 저장된 요청 기록(`posts/<ID>.json`)의 본문을 찾습니다. 없으면 `conversations.history` 읽기를 시도합니다. 이 길도 열린 요청을 먼저 선점(`posts/done/`으로 이동)한 뒤 화면을 고칩니다.
 
-수신기도 이 일을 스스로 합니다. 버튼이 남은 글의 스레드에 직접 글로 답하면 `autoUnbuttonOnReply`가 그 스레드의 열린 요청을 먼저 선점하고, 기록한 뒤, 낡은 버튼을 거두며 `Replied in text "..." at 13:55 · trace 3fa9c1d2e4b7` 같은 메모를 남깁니다. 범위는 DM입니다(아래 "일회용 동의와 그 범위" 참고).
+수신기도 이 일을 스스로 합니다. 버튼이 남은 글의 스레드에 직접 글로 답하면 `autoUnbuttonOnReply`가 그 스레드의 열린 요청을 먼저 선점하고, 기록한 뒤, 낡은 버튼을 거두며 `Replied "..." · 13:55`(`SLACK_TRACE_ANCHOR=1`이면 `· trace 3fa9c1d2e4b7` 포함) 같은 메모를 남깁니다. 범위는 DM입니다(아래 "일회용 동의와 그 범위" 참고).
 
 ## 공개 부품
 
-바깥 코드는 뒤에 있는 파일이 아니라 선별된 하위 경로를 import해야 합니다. 저장소 루트의 `examples/minimal-bot.mjs`가 네트워크 없이 이 부품들을 실행해 보여 줍니다. 이름 20개의 전체 지도는 루트 README에 있습니다.
+바깥 코드는 뒤에 있는 파일이 아니라 선별된 하위 경로를 import해야 합니다. 저장소 루트의 `examples/minimal-bot.mjs`가 네트워크 없이 이 부품들을 실행해 보여 줍니다. 이름 16개의 전체 지도는 루트 README에 있습니다.
 
 | 하위 경로 | 내놓는 이름 |
 |---|---|
@@ -164,7 +196,7 @@ import { streamReply, setAgentStatus } from "aside-kit/panel/slack/stream";
 
 | 열지 않은 것 | 이유 |
 |---|---|
-| 날 `api()`, `GET_METHODS` | 편집 규칙을 우회하는 길이 됩니다. Slack으로 가는 공개 경로는 `composeMessage`, `renderMessage` 하나입니다. |
+| 하위 수준의 `api()`, `GET_METHODS` | 편집 규칙을 우회하는 길이 됩니다. Slack으로 가는 공개 경로는 `composeMessage`, `renderMessage` 하나입니다. |
 | 여러 번 쓰는 버튼 | 동의는 일회용입니다. 한 번 쓰인 요청은 `replayed`로 거절됩니다. |
 | `ALLOW_ANY_USER` | 라이브러리는 환경을 읽지 않습니다. 환경 변수는 CLI와 수신기 경계의 일이고, 실험 전용입니다. |
 | 상태 폴더 경로 | 참조 구현의 사정입니다. `createGate({ stateDir })`로 인자로 넘깁니다. |
@@ -191,7 +223,7 @@ import { streamReply, setAgentStatus } from "aside-kit/panel/slack/stream";
 
 수신기는 클릭을 받으면 **선점, 기록, 전달, 화면 갱신** 순으로 처리합니다. 선점은 `posts/<요청 ID>.json`을 `posts/done/`으로 `renameSync`하는 것이고, 이 이름 바꾸기는 원자적이라 클릭과 글 답장이 겹쳐도 하나만 통과합니다. 두 번째는 `ENOENT`로 실패하고 `replayed`로 거절됩니다. 열린 기록이 없는 클릭은 거절하고 기록합니다. 기록에는 `thread_ts`와 `expiresAt`(기본 24시간)이 들어 있어서, 일주일 전 승인 버튼은 `expired`로 거절되고, 버튼 글이 스레드 답글이어도 같은 스레드의 글 답장이 열린 요청을 찾습니다. CLI도 글을 올릴 때 같은 형식의 기록을 씁니다(`block_id`는 `choices:<ID>`). 수정(`edit.sh`)은 그 글의 이전 요청을 모두 쓴 것으로 처리하고 새 요청을 등록합니다.
 
-범위는 DM입니다. 번들 manifest는 `message.im`만 구독하므로 글로 답해 버튼을 거두는 동작은 DM에서만 일어납니다. 채널에 올린 버튼 글을 글 답장으로 거두려면 `message.channels` 구독을 직접 추가해야 합니다(manifest는 최소로 정직하게 유지합니다). 클릭의 일회용 보장은 채널에서도 같습니다. 이 버전 이전에 올린 버튼 글은 기록이 없으므로 클릭이 `unknown`으로 거절됩니다.
+범위는 DM입니다. DM용 앱은 `message.im`을 구독하고 Agents는 메시지를 구독하지 않으므로 글로 답해 버튼을 거두는 동작은 DM에서만 일어납니다. 채널에 올린 버튼 글을 글 답장으로 거두려면 `message.channels` 구독을 직접 추가해야 합니다(manifest는 최소로 정직하게 유지합니다). 클릭의 일회용 보장은 채널에서도 같습니다. 이 버전 이전에 올린 버튼 글은 기록이 없으므로 클릭이 `unknown`으로 거절됩니다.
 
 ### Stop 버튼
 
@@ -212,7 +244,7 @@ import { streamReply, setAgentStatus } from "aside-kit/panel/slack/stream";
 
 `<stateDir>/trace.jsonl`은 수신기와 `createGate`가 쓰는 SHA-256 해시 사슬 JSONL입니다. 항목은 정확히 `seq`, `at`, `event`, `data`, `prevHash`, `hash`만 가지며, 이 밖의 필드가 붙으면 `verifyTrace`가 `unknown_field`로 거부합니다. 남기는 사건은 `action.accepted`, `action.rejected`(`not_owner`, `replayed`, `halted`, `expired`), `ask.closed`, `halt`, `resume`, `hook.result`(본문 대신 `sha256`)입니다. 쓸 때마다 잠금 파일을 잡고 디스크의 마지막 줄을 다시 읽으므로 수신기와 다른 프로세스가 같은 파일에 써도 사슬이 갈라지지 않습니다. 쓰다 죽어 마지막 줄만 깨졌다면 그 조각을 `trace.torn-<시각>`으로 옮기고 `trace.recovered`를 남긴 뒤 계속합니다. 다른 곳이 깨졌다면 진짜 변조 신호이므로 `ERR_TRACE_BROKEN`으로 멈춥니다. Slack 봇, 사용자, 앱 수준 토큰과 `hooks.slack.com/actions|commands/` 경로는 해시 전에 가려집니다.
 
-이 사슬이 증명하는 것은 제자리 수정, 삭제, 순서 바꿈입니다. **끝부분 잘라내기와 전체 재작성은 로컬 해시만으로 잡을 수 없습니다.** 파일에 쓸 수 있는 쪽이 해시를 처음부터 다시 계산하면 통과하기 때문입니다. 이를 잡으려면 파일 밖의 anchor와 대조해야 합니다. 수신기가 버튼을 닫을 때 Slack의 맥락 줄에 머리 해시 앞 12자를 붙입니다(`Selected "..." at 14:02 · trace 3fa9c1d2e4b7`). `gate.verify({ anchor: "3fa9c1d2e4b7" })` 또는 `verifyTrace(lines, { anchor })`는 그 항목이 사슬에 아직 있는지 확인합니다. 같은 사용자 권한 아래에서 로컬 기록만으로 변조 불가를 만들 수는 없습니다.
+이 사슬이 증명하는 것은 제자리 수정, 삭제, 순서 바꿈입니다. **끝부분 잘라내기와 전체 재작성은 로컬 해시만으로 잡을 수 없습니다.** 파일에 쓸 수 있는 쪽이 해시를 처음부터 다시 계산하면 통과하기 때문입니다. 이를 잡으려면 파일 밖의 anchor와 대조해야 합니다. `SLACK_TRACE_ANCHOR=1`을 켜면 수신기가 버튼을 닫을 때 Slack의 맥락 줄에 머리 해시 앞 12자를 붙입니다(`Selected "..." · 14:02 · trace 3fa9c1d2e4b7`, 기본은 `Selected "..." · 14:02`). `gate.verify({ anchor: "3fa9c1d2e4b7" })` 또는 `verifyTrace(lines, { anchor })`는 그 항목이 사슬에 아직 있는지 확인합니다. 같은 사용자 권한 아래에서 로컬 기록만으로 변조 불가를 만들 수는 없습니다.
 
 ## 상태 디렉터리
 

@@ -206,3 +206,85 @@ test("composeMessage rules: no --- rules, no dashes, no backticks in bold, choic
   assert.equal(codeOf(() => composeMessage({ ...base, choices: ["1. already numbered", "two"], recommended: 1 })), "ERR_OUTPUT_BAD_CHOICES");
   assert.equal(codeOf(() => composeMessage({ ...base, choices: ["two\nlines", "two"], recommended: 1 })), "ERR_OUTPUT_BAD_CHOICES");
 });
+
+test("choice cards: inline (추천) / (recommended) and > 이유: N번 extract choices and recommendation", () => {
+  const inlineKo = validateOutput("1. **소 15kg**(추천): 최근 기준\n2. **소 10kg**: 대안", { requireHeader: false, requireClosing: false });
+  assert.equal(inlineKo.ok, true);
+  assert.equal(inlineKo.choices.recommended, 1);
+  assert.equal(inlineKo.choices.choices.length, 2);
+
+  const inlineEn = validateOutput("1. Keep\n2. Switch (recommended)", { requireHeader: false, requireClosing: false });
+  assert.equal(inlineEn.ok, true);
+  assert.equal(inlineEn.choices.recommended, 2);
+
+  const reasonLine = validateOutput("1. A\n2. B\n> 이유: 2번이 더 안전해.", { requireHeader: false, requireClosing: false });
+  assert.equal(reasonLine.ok, true);
+  assert.equal(reasonLine.choices.recommended, 2);
+
+  const singleItem = validateOutput("1. Use LTS (recommended)", { requireHeader: false, requireClosing: false });
+  assert.equal(singleItem.ok, true);
+  assert.equal(singleItem.choices, null);
+
+  const sixItems = validateOutput("1. A (recommended)\n2. B\n3. C\n4. D\n5. E\n6. F", { requireHeader: false, requireClosing: false });
+  assert.equal(sixItems.ok, true);
+  assert.equal(sixItems.choices, null);
+
+  const nonConsecutive = validateOutput("1. A (추천)\n3. B", { requireHeader: false, requireClosing: false });
+  assert.equal(nonConsecutive.ok, true);
+  assert.equal(nonConsecutive.choices, null);
+
+  const insideFence = validateOutput("```\n1. A (recommended)\n2. B\n```", { requireHeader: false, requireClosing: false });
+  assert.equal(insideFence.ok, true);
+  assert.equal(insideFence.choices, null);
+});
+
+test("choice cards: neutral numbered options extract only when closing is Waiting on", () => {
+  const relaxed = { requireHeader: false, requireClosing: false };
+  const waiting = validateOutput("1. **오전** 집중 처리\n2. **오후** 배치 처리\n3. 보류\n\n숨김 예측 맞힘: 3개 중 2개\n\nWaiting on Namu.", relaxed);
+  assert.equal(waiting.ok, true);
+  assert.deepEqual(waiting.choices, {
+    choices: [
+      { number: 1, label: "1. **오전** 집중 처리" },
+      { number: 2, label: "2. **오후** 배치 처리" },
+      { number: 3, label: "3. 보류" },
+    ],
+    recommended: null,
+  });
+
+  const multipleBlocks = validateOutput("참고 요약:\n1. 이전 항목\n2. 이전 다른 항목\n\n고를 항목:\n1. 옵션 A\n2. 옵션 B\n\nWaiting on.", relaxed);
+  assert.equal(multipleBlocks.ok, true);
+  assert.deepEqual(multipleBlocks.choices, {
+    choices: [
+      { number: 1, label: "1. 옵션 A" },
+      { number: 2, label: "2. 옵션 B" },
+    ],
+    recommended: null,
+  });
+
+  const priorityInline = validateOutput("1. 옵션 A\n2. 옵션 B (recommended)\n\nWaiting on Namu.", relaxed);
+  assert.equal(priorityInline.choices.recommended, 2);
+
+  for (const text of [
+    "1. 옵션 A\n2. 옵션 B\n\nAll set.",
+    "1. 옵션 A\n2. 옵션 B\n\nHanded off.",
+    "1. 옵션 A\n2. 옵션 B",
+    "1. 옵션 A\n2. 옵션 B\nWaiting on Namu.",
+    "1. 단독\n\nWaiting on Namu.",
+    "1. A\n2. B\n3. C\n4. D\n5. E\n6. F\n\nWaiting on Namu.",
+    "```\n1. A\n2. B\n```\n\nWaiting on Namu.",
+  ]) {
+    const report = validateOutput(text, relaxed);
+    assert.equal(report.ok, true, text);
+    assert.equal(report.choices, null, text);
+  }
+});
+
+test("validateOutput corrects a missing header blank line once and counts astral text by code points", () => {
+  const report = validateOutput("**demo / ship**\\nBody\\n\\nAll set.");
+  assert.equal(report.root, "**demo / ship**\n\nBody\n\nAll set.");
+  assert.equal(report.header.blankAfter, true);
+  assert.deepEqual(report.header, parseHeader(report.root));
+
+  const relaxed = { requireHeader: false, requireClosing: false };
+  assert.equal(validateOutput("a\ud800b\udc00\ud83d\ude80", relaxed).length, 5);
+});

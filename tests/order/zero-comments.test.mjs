@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
-const EXCEPTIONS = new Set(["panel/extension/custom.css", "panel/extension/custom.js"]);
+const EXCEPTIONS = new Set();
 
 function scanJsComments(text) {
   const hits = [];
@@ -116,7 +116,7 @@ function commentLines(file, text) {
   return [];
 }
 
-test("zero comments in kit code: only the custom.css and custom.js user slots may carry comments", () => {
+test("zero comments in kit code", () => {
   const files = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], { cwd: root, encoding: "utf8" })
     .split("\n").filter(Boolean)
     .filter((file) => /\.(mjs|js|swift|sh|css|html)$/.test(file))
