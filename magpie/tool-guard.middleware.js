@@ -638,6 +638,926 @@ export function repairSlackCardQuestion(text, opts = {}) {
   return out.join("\n");
 }
 
+const MAC_CARD_STAR_BOLD_RE = /(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s.,!?:;)\]}"'])/g;
+
+function repairMacCardSegment(seg) {
+  return seg
+    .replace(SLACK_CARD_BOLD_RE, "$1")
+    .replace(MAC_CARD_STAR_BOLD_RE, "$1$2")
+    .replace(SLACK_CARD_FILE_LINK_RE, "$1")
+    .replace(SLACK_CARD_WIKI_RE, "$1");
+}
+
+function repairMacCardLine(line) {
+  let s = line.trim();
+  if (!s || SLACK_CARD_HR_RE.test(s)) return "";
+  s = s.replace(/^>\s?/, "");
+  const hm = SLACK_CARD_HEADING_RE.exec(s);
+  const base = hm ? hm[1].trim() : s;
+  const out = [];
+  let pos = 0;
+  const codeRe = /`[^`\n]*`/g;
+  let m;
+  while ((m = codeRe.exec(base)) !== null) {
+    out.push(repairMacCardSegment(base.slice(pos, m.index)));
+    out.push(m[0]);
+    pos = m.index + m[0].length;
+  }
+  out.push(repairMacCardSegment(base.slice(pos)));
+  return out.join("").replace(/[ \t]+/g, " ").trim();
+}
+
+export function repairMacCardQuestion(text) {
+  if (typeof text !== "string" || !text) return text;
+  const parts = [];
+  for (const rawLine of text.split("\n")) {
+    const s = rawLine.trim();
+    if (s.startsWith("```")) continue;
+    const fixed = repairMacCardLine(rawLine);
+    if (fixed) parts.push(fixed);
+  }
+  return parts.join(" ").replace(/[ \t]+/g, " ").trim();
+}
+
+const SLACK_BOLD_JOINER = "\u2060";
+
+function isBoldFlankWs(ch) {
+  if (!ch) return true;
+  const c = ch.charCodeAt(0);
+  return (
+    c === 0x20 ||
+    c === 0x09 ||
+    c === 0x0a ||
+    c === 0x0d ||
+    c === 0x0c ||
+    c === 0x0b ||
+    c === 0x00a0 ||
+    c === 0x3000
+  );
+}
+
+function isBoldFlankPunct(ch) {
+  if (!ch) return false;
+  const c = ch.charCodeAt(0);
+  if (
+    (c >= 0x21 && c <= 0x2f) ||
+    (c >= 0x3a && c <= 0x40) ||
+    (c >= 0x5b && c <= 0x60) ||
+    (c >= 0x7b && c <= 0x7e)
+  ) {
+    return true;
+  }
+  if (c >= 0x2010 && c <= 0x2027) return true;
+  if (c >= 0x2030 && c <= 0x205e) return true;
+  if (c >= 0x20a0 && c <= 0x20cf) return true;
+  if (c >= 0x2190 && c <= 0x27bf) return true;
+  if (c >= 0x3001 && c <= 0x303f) return true;
+  if (
+    (c >= 0xfe30 && c <= 0xfe6f) ||
+    (c >= 0xff01 && c <= 0xff0f) ||
+    (c >= 0xff1a && c <= 0xff20) ||
+    (c >= 0xff3b && c <= 0xff40) ||
+    (c >= 0xff5b && c <= 0xff65)
+  ) {
+    return true;
+  }
+  if (c === 0x00d7 || c === 0x00f7) return true;
+  if (c >= 0x00a1 && c <= 0x00bf) {
+    return (
+      c !== 0x00aa &&
+      c !== 0x00b2 &&
+      c !== 0x00b3 &&
+      c !== 0x00b5 &&
+      c !== 0x00b9 &&
+      c !== 0x00ba &&
+      c !== 0x00bc &&
+      c !== 0x00bd &&
+      c !== 0x00be
+    );
+  }
+  return false;
+}
+
+function isBoldFlankWord(ch) {
+  return Boolean(ch) && !isBoldFlankWs(ch) && !isBoldFlankPunct(ch);
+}
+
+const SYS_TAG_OPEN = "<system_message>";
+const SYS_TAG_CLOSE = "</system_message>";
+
+function createSysTagEscaper() {
+  let buf = "";
+  let fixes = 0;
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk) return "";
+      if (!buf && chunk.indexOf("<") < 0) return chunk;
+      const out = [];
+      let i = 0;
+      const n = chunk.length;
+      while (i < n) {
+        if (!buf) {
+          const lt = chunk.indexOf("<", i);
+          if (lt < 0) {
+            out.push(chunk.slice(i));
+            break;
+          }
+          if (lt > i) out.push(chunk.slice(i, lt));
+          buf = "<";
+          i = lt + 1;
+          continue;
+        }
+        const cand = buf + chunk[i];
+        const low = cand.toLowerCase();
+        if (low === SYS_TAG_OPEN || low === SYS_TAG_CLOSE) {
+          out.push("\u2039" + cand.slice(1, -1) + "\u203a");
+          fixes += 1;
+          buf = "";
+          i += 1;
+        } else if (SYS_TAG_OPEN.startsWith(low) || SYS_TAG_CLOSE.startsWith(low)) {
+          buf = cand;
+          i += 1;
+        } else {
+          out.push(buf);
+          buf = "";
+        }
+      }
+      return out.join("");
+    },
+    flush() {
+      const rest = buf;
+      buf = "";
+      return rest;
+    },
+    get fixes() {
+      return fixes;
+    },
+  };
+}
+
+function isDeadLinkPrefix(rawUrl) {
+  const ltrim = rawUrl.replace(/^[ \t]+/, "");
+  if (!ltrim) return true;
+  const low = ltrim.toLowerCase();
+  if (low.startsWith("file://") || low.startsWith("chrome-extension://")) {
+    return !/\s\S/.test(ltrim);
+  }
+  return "file://".startsWith(low) || "chrome-extension://".startsWith(low);
+}
+
+function isCompleteDeadLink(rawUrl) {
+  const t = rawUrl.trim();
+  const low = t.toLowerCase();
+  if (low.startsWith("file://")) return t.length > 7 && !/\s/.test(t);
+  if (low.startsWith("chrome-extension://")) return t.length > 19 && !/\s/.test(t);
+  return false;
+}
+
+function createSlackMarkdownRepairer(opts = {}) {
+  const joiner = typeof opts.joiner === "string" && opts.joiner ? opts.joiner : SLACK_BOLD_JOINER;
+  let atLineStart = true;
+  let leadSpaces = 0;
+  let fence = null;
+  let pendingFenceCh = "";
+  let pendingFenceCount = 0;
+  let codeTicks = 0;
+  let pendingCodeTicks = 0;
+  let inBold = false;
+  let prev = "";
+  let pendingBackslash = false;
+  let pendingStars = 0;
+  let pendingHigh = "";
+  let linkPhase = 0;
+  let linkBuf = "";
+  let linkUrl = "";
+  let replayingLink = false;
+  let boldFixes = 0;
+  let fileLinkFixes = 0;
+
+  function replayChars(text, out) {
+    const prevReplay = replayingLink;
+    replayingLink = true;
+    try {
+      let i = 0;
+      while (i < text.length) {
+        const c = text.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+          const next = text.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            stepChar(text.slice(i, i + 2), out);
+            i += 2;
+            continue;
+          }
+        }
+        stepChar(text[i], out);
+        i += 1;
+      }
+    } finally {
+      replayingLink = prevReplay;
+    }
+  }
+
+  function stepChar(ch, out) {
+    if (linkPhase > 0) {
+      if (linkPhase === 1) {
+        if (!ch || ch === "\n" || ch === "\r" || linkBuf.length >= 160) {
+          const saved = linkBuf;
+          linkPhase = 0;
+          linkBuf = "";
+          replayChars(saved, out);
+          if (ch) stepChar(ch, out);
+          else stepChar("", out);
+          return;
+        }
+        if (ch === "[") {
+          const saved = linkBuf;
+          linkPhase = 0;
+          linkBuf = "";
+          replayChars(saved, out);
+          stepChar(ch, out);
+          return;
+        }
+        if (ch === "]") {
+          if (linkBuf.length === 1) {
+            linkPhase = 0;
+            linkBuf = "";
+            replayChars("[]", out);
+            return;
+          }
+          linkBuf += "]";
+          linkPhase = 2;
+          return;
+        }
+        linkBuf += ch;
+        return;
+      }
+      if (linkPhase === 2) {
+        if (ch === "(") {
+          linkPhase = 3;
+          linkUrl = "";
+          return;
+        }
+        const saved = linkBuf;
+        linkPhase = 0;
+        linkBuf = "";
+        replayChars(saved, out);
+        if (ch) stepChar(ch, out);
+        else stepChar("", out);
+        return;
+      }
+      if (linkPhase === 3) {
+        if (ch === ")") {
+          const savedLabel = linkBuf.slice(1, -1);
+          const savedRaw = linkBuf + "(" + linkUrl + ")";
+          const matched = isCompleteDeadLink(linkUrl);
+          linkPhase = 0;
+          linkBuf = "";
+          linkUrl = "";
+          if (matched) {
+            fileLinkFixes += 1;
+            replayChars(savedLabel, out);
+          } else {
+            replayChars(savedRaw, out);
+          }
+          return;
+        }
+        if (!ch || ch === "\n" || ch === "\r" || linkUrl.length >= 512) {
+          const saved = linkBuf + "(" + linkUrl;
+          linkPhase = 0;
+          linkBuf = "";
+          linkUrl = "";
+          replayChars(saved, out);
+          if (ch) stepChar(ch, out);
+          else stepChar("", out);
+          return;
+        }
+        linkUrl += ch;
+        if (!isDeadLinkPrefix(linkUrl)) {
+          const saved = linkBuf + "(" + linkUrl;
+          linkPhase = 0;
+          linkBuf = "";
+          linkUrl = "";
+          replayChars(saved, out);
+        }
+        return;
+      }
+    }
+
+    if (fence !== null) {
+      if (!ch) return;
+      out.push(ch);
+      if (fence.openingLine) {
+        if (ch === "\n") {
+          fence.openingLine = false;
+          fence.leadSpaces = 0;
+          fence.closeCount = 0;
+          fence.seenTrailingWs = false;
+          fence.lineValid = true;
+        }
+        return;
+      }
+      if (ch === "\n") {
+        if (fence.lineValid && fence.closeCount >= fence.len) {
+          fence = null;
+          atLineStart = true;
+          leadSpaces = 0;
+          prev = "\n";
+        } else {
+          fence.leadSpaces = 0;
+          fence.closeCount = 0;
+          fence.seenTrailingWs = false;
+          fence.lineValid = true;
+        }
+        return;
+      }
+      if (fence.lineValid) {
+        if (fence.closeCount === 0 && ch === " " && fence.leadSpaces < 3) {
+          fence.leadSpaces += 1;
+        } else if (!fence.seenTrailingWs && ch === fence.ch) {
+          fence.closeCount += 1;
+        } else if (fence.closeCount >= fence.len && (ch === " " || ch === "\t" || ch === "\r")) {
+          fence.seenTrailingWs = true;
+        } else {
+          fence.lineValid = false;
+        }
+      }
+      return;
+    }
+
+    if (pendingFenceCount > 0) {
+      if (ch === pendingFenceCh) {
+        pendingFenceCount += 1;
+        return;
+      }
+      const fch = pendingFenceCh;
+      const fcnt = pendingFenceCount;
+      pendingFenceCh = "";
+      pendingFenceCount = 0;
+      if (fcnt >= 3) {
+        out.push(fch.repeat(fcnt));
+        fence = {
+          ch: fch,
+          len: fcnt,
+          openingLine: true,
+          leadSpaces: 0,
+          closeCount: 0,
+          seenTrailingWs: false,
+          lineValid: true,
+        };
+        inBold = false;
+        codeTicks = 0;
+        atLineStart = false;
+        leadSpaces = 0;
+        if (ch) stepChar(ch, out);
+        return;
+      }
+      out.push(fch.repeat(fcnt));
+      atLineStart = false;
+      leadSpaces = 0;
+      if (fch === "`") {
+        codeTicks = fcnt;
+        prev = "`";
+      } else {
+        prev = fch;
+      }
+    }
+
+    if (codeTicks > 0) {
+      if (ch === "`") {
+        pendingCodeTicks += 1;
+        return;
+      }
+      if (pendingCodeTicks > 0) {
+        const run = pendingCodeTicks;
+        pendingCodeTicks = 0;
+        out.push("`".repeat(run));
+        prev = "`";
+        if (run === codeTicks) {
+          codeTicks = 0;
+        }
+      }
+      if (codeTicks > 0) {
+        if (!ch) return;
+        out.push(ch);
+        if (ch === "\n") {
+          if (prev === "\n") {
+            codeTicks = 0;
+            inBold = false;
+            prev = "";
+          } else {
+            prev = "\n";
+          }
+          atLineStart = true;
+          leadSpaces = 0;
+        } else {
+          prev = ch;
+          atLineStart = false;
+          leadSpaces = 0;
+        }
+        return;
+      }
+    }
+
+    if (pendingCodeTicks > 0) {
+      if (ch === "`") {
+        pendingCodeTicks += 1;
+        return;
+      }
+      const run = pendingCodeTicks;
+      pendingCodeTicks = 0;
+      out.push("`".repeat(run));
+      prev = "`";
+      atLineStart = false;
+      leadSpaces = 0;
+      if (!ch) return;
+      codeTicks = run;
+      stepChar(ch, out);
+      return;
+    }
+
+    if (pendingBackslash) {
+      pendingBackslash = false;
+      if (!ch) {
+        out.push("\\");
+        prev = "\\";
+        return;
+      }
+      out.push("\\" + ch);
+      if (ch === "\n") {
+        prev = "\n";
+        atLineStart = true;
+        leadSpaces = 0;
+      } else {
+        prev = ch;
+        atLineStart = false;
+        leadSpaces = 0;
+      }
+      return;
+    }
+
+    if (pendingStars > 0) {
+      if (ch === "*") {
+        pendingStars += 1;
+        return;
+      }
+      const run = pendingStars;
+      pendingStars = 0;
+      if (run === 2) {
+        if (!inBold) {
+          if (!isBoldFlankWs(ch)) {
+            if (isBoldFlankPunct(ch) && isBoldFlankWord(prev)) {
+              out.push("**" + joiner);
+              boldFixes += 1;
+              prev = joiner;
+            } else {
+              out.push("**");
+              prev = "*";
+            }
+            inBold = true;
+          } else {
+            out.push("**");
+            prev = "*";
+          }
+        } else if (!isBoldFlankWs(prev)) {
+          if (isBoldFlankPunct(prev) && isBoldFlankWord(ch)) {
+            out.push(joiner + "**");
+            boldFixes += 1;
+          } else {
+            out.push("**");
+          }
+          inBold = false;
+          prev = "*";
+        } else {
+          out.push("**");
+          prev = "*";
+        }
+      } else {
+        out.push("*".repeat(run));
+        prev = "*";
+      }
+      atLineStart = false;
+      leadSpaces = 0;
+    }
+
+    if (!ch) return;
+    if (ch === "\n") {
+      out.push("\n");
+      if (prev === "\n") {
+        inBold = false;
+        prev = "";
+      } else {
+        prev = "\n";
+      }
+      atLineStart = true;
+      leadSpaces = 0;
+      return;
+    }
+    if (atLineStart) {
+      if (ch === " " && leadSpaces < 3) {
+        out.push(" ");
+        prev = " ";
+        leadSpaces += 1;
+        return;
+      }
+      if ((ch === "`" || ch === "~") && leadSpaces <= 3) {
+        pendingFenceCh = ch;
+        pendingFenceCount = 1;
+        return;
+      }
+      atLineStart = false;
+      leadSpaces = 0;
+    }
+    if (ch === "\\") {
+      pendingBackslash = true;
+      return;
+    }
+    if (ch === "`") {
+      pendingCodeTicks = 1;
+      return;
+    }
+    if (ch === "*") {
+      pendingStars = 1;
+      return;
+    }
+    if (!replayingLink && ch === "[" && prev !== "!") {
+      linkPhase = 1;
+      linkBuf = "[";
+      return;
+    }
+    out.push(ch);
+    prev = ch;
+  }
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk) return "";
+      const s = pendingHigh ? pendingHigh + chunk : chunk;
+      pendingHigh = "";
+      const out = [];
+      let i = 0;
+      while (i < s.length) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          if (i + 1 >= s.length) {
+            pendingHigh = s[i];
+            break;
+          }
+          const next = s.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            stepChar(s.slice(i, i + 2), out);
+            i += 2;
+            continue;
+          }
+        }
+        stepChar(s[i], out);
+        i += 1;
+      }
+      return out.join("");
+    },
+    flush() {
+      const out = [];
+      if (pendingHigh) {
+        const hi = pendingHigh;
+        pendingHigh = "";
+        stepChar(hi, out);
+      }
+      stepChar("", out);
+      return out.join("");
+    },
+    get boldFixes() {
+      return boldFixes;
+    },
+    get fileLinkFixes() {
+      return fileLinkFixes;
+    },
+  };
+}
+
+function parseFenceOpen(line) {
+  const noCr = line.endsWith("\r") ? line.slice(0, -1) : line;
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(noCr);
+  if (!m) return null;
+  const ch = m[1][0];
+  if (ch === "`" && m[2].includes("`")) return null;
+  return { ch, len: m[1].length };
+}
+
+function isFenceClose(line, fence) {
+  const noCr = line.endsWith("\r") ? line.slice(0, -1) : line;
+  const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(noCr);
+  return Boolean(m && m[1][0] === fence.ch && m[1].length >= fence.len);
+}
+
+function hasClosingBacktickRun(str, from, run) {
+  let k = from;
+  while (k < str.length) {
+    if (str[k] === "`") {
+      let end = k;
+      while (end < str.length && str[end] === "`") end += 1;
+      if (end - k === run) return true;
+      k = end;
+      continue;
+    }
+    k += 1;
+  }
+  return false;
+}
+
+function parseStandaloneBoldHeader(line) {
+  const noCr = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (/ {2,}$/.test(noCr)) return null;
+  const trimmedEnd = noCr.replace(/[ \t]+$/, "");
+  if (trimmedEnd.length < 5) return null;
+  let listIndent = 0;
+  let body = "";
+  const listMatch = /^( {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+)(.*)$/.exec(trimmedEnd);
+  if (listMatch) {
+    listIndent = listMatch[1].length;
+    body = listMatch[2];
+  } else {
+    const plainMatch = /^( {0,3})(.*)$/.exec(trimmedEnd);
+    if (!plainMatch) return null;
+    body = plainMatch[2];
+  }
+  if (body.length < 5 || !body.startsWith("**") || !body.endsWith("**")) return null;
+  if (body.startsWith("***") || body.endsWith("***")) return null;
+  const inner = body.slice(2, -2);
+  if (!inner || isBoldFlankWs(inner[0]) || isBoldFlankWs(inner[inner.length - 1])) return null;
+  let ticks = 0;
+  let i = 0;
+  while (i < inner.length) {
+    const c = inner[i];
+    if (ticks > 0) {
+      if (c === "`") {
+        let j = i;
+        while (j < inner.length && inner[j] === "`") j += 1;
+        if (j - i === ticks) ticks = 0;
+        i = j;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (c === "\\" && i + 1 < inner.length) {
+      i += 2;
+      continue;
+    }
+    if (c === "`") {
+      let j = i;
+      while (j < inner.length && inner[j] === "`") j += 1;
+      const run = j - i;
+      if (hasClosingBacktickRun(inner, j, run)) ticks = run;
+      i = j;
+      continue;
+    }
+    if (c === "*" && inner[i + 1] === "*") return null;
+    i += 1;
+  }
+  return { listIndent };
+}
+
+function classifyThematicBreakPrefix(rest, ch, atEof) {
+  let count = 0;
+  for (let i = 0; i < rest.length; i += 1) {
+    const c = rest[i];
+    if (c === ch) {
+      count += 1;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") continue;
+    if (c === "\n") return count >= 3 ? "keep" : "insert";
+    return "insert";
+  }
+  if (atEof || rest.length >= 24) return count >= 3 ? "keep" : "insert";
+  return "wait";
+}
+
+function classifyNextLinePrefix(buf, listIndent, atEof) {
+  let i = 0;
+  while (i < buf.length && (buf[i] === " " || buf[i] === "\t")) i += 1;
+  const lead = buf.slice(0, i);
+  const rest = buf.slice(i);
+  if (!rest) {
+    if (atEof || lead.length >= 16) return "keep";
+    return "wait";
+  }
+  if (rest[0] === "\n") return "keep";
+  if (rest[0] === "\r") {
+    if (rest.length === 1 && !atEof) return "wait";
+    return "keep";
+  }
+  if (listIndent === 0 && (lead.length >= 4 || lead.includes("\t"))) return "keep";
+  const first = rest[0];
+  if (first === ">") return "keep";
+  if (first === "`" || first === "~") {
+    if (lead.length <= listIndent + 3) {
+      let j = 0;
+      while (j < rest.length && rest[j] === first) j += 1;
+      if (j >= 3) return "keep";
+      if (j === rest.length && !atEof) return "wait";
+    }
+    return "insert";
+  }
+  if (first === "#") {
+    let j = 0;
+    while (j < rest.length && rest[j] === "#") j += 1;
+    if (j <= 6) {
+      if (j === rest.length) return atEof ? "keep" : "wait";
+      const next = rest[j];
+      if (next === " " || next === "\t" || next === "\n" || next === "\r") return "keep";
+    }
+    return "insert";
+  }
+  if (first === "-" || first === "*" || first === "+") {
+    if (rest.length === 1) return atEof ? "insert" : "wait";
+    if (rest[1] === " " || rest[1] === "\t") return "keep";
+    if (first === "-" || first === "*") return classifyThematicBreakPrefix(rest, first, atEof);
+    return "insert";
+  }
+  if (first === "_") return classifyThematicBreakPrefix(rest, "_", atEof);
+  if (first >= "0" && first <= "9") {
+    let j = 0;
+    while (j < rest.length && rest[j] >= "0" && rest[j] <= "9") j += 1;
+    if (j <= 9) {
+      if (j === rest.length) return atEof ? "insert" : "wait";
+      const sep = rest[j];
+      if (sep === "." || sep === ")") {
+        if (j + 1 === rest.length) return atEof ? "insert" : "wait";
+        const after = rest[j + 1];
+        if (after === " " || after === "\t") return "keep";
+      }
+    }
+    return "insert";
+  }
+  return "insert";
+}
+
+function createMacBoldBreakRepairer() {
+  let inFence = null;
+  let curLine = "";
+  let curLineOverflow = false;
+  let pendingAfterBold = null;
+  let pendingNext = "";
+  let pendingHigh = "";
+  let boldBreakFixes = 0;
+
+  function emitPending(decision, out) {
+    const buf = pendingNext;
+    const info = pendingAfterBold;
+    pendingAfterBold = null;
+    pendingNext = "";
+    if (decision === "insert") {
+      let leadLen = 0;
+      while (leadLen < buf.length && (buf[leadLen] === " " || buf[leadLen] === "\t")) leadLen += 1;
+      const pad = info.listIndent > leadLen ? " ".repeat(info.listIndent - leadLen) : "";
+      out.push("\n" + pad + buf);
+      boldBreakFixes += 1;
+    } else {
+      out.push(buf);
+    }
+  }
+
+  function finishLine() {
+    if (!curLineOverflow) {
+      if (inFence !== null) {
+        if (isFenceClose(curLine, inFence)) inFence = null;
+      } else {
+        const opened = parseFenceOpen(curLine);
+        if (opened) {
+          inFence = opened;
+        } else {
+          const boldHeader = parseStandaloneBoldHeader(curLine);
+          if (boldHeader) pendingAfterBold = boldHeader;
+        }
+      }
+    }
+    curLine = "";
+    curLineOverflow = false;
+  }
+
+  function stepChar(ch, out) {
+    if (!ch) {
+      if (pendingAfterBold !== null) {
+        const decision = classifyNextLinePrefix(pendingNext, pendingAfterBold.listIndent, true);
+        emitPending(decision, out);
+      }
+      return;
+    }
+    if (pendingAfterBold !== null) {
+      pendingNext += ch;
+      const decision = classifyNextLinePrefix(pendingNext, pendingAfterBold.listIndent, false);
+      if (decision !== "wait") emitPending(decision, out);
+    } else {
+      out.push(ch);
+    }
+    if (ch === "\n") {
+      finishLine();
+    } else if (!curLineOverflow) {
+      if (curLine.length < 320) curLine += ch;
+      else curLineOverflow = true;
+    }
+  }
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk) return "";
+      const s = pendingHigh ? pendingHigh + chunk : chunk;
+      pendingHigh = "";
+      const out = [];
+      let i = 0;
+      while (i < s.length) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          if (i + 1 >= s.length) {
+            pendingHigh = s[i];
+            break;
+          }
+          const next = s.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            stepChar(s.slice(i, i + 2), out);
+            i += 2;
+            continue;
+          }
+        }
+        stepChar(s[i], out);
+        i += 1;
+      }
+      return out.join("");
+    },
+    flush() {
+      const out = [];
+      if (pendingHigh) {
+        const hi = pendingHigh;
+        pendingHigh = "";
+        stepChar(hi, out);
+      }
+      stepChar("", out);
+      return out.join("");
+    },
+    get boldBreakFixes() {
+      return boldBreakFixes;
+    },
+  };
+}
+
+export function createRenderRepairer(opts = {}) {
+  const isSlack = Boolean(opts.isSlack);
+  const md = isSlack ? createSlackMarkdownRepairer(opts) : null;
+  const mac = isSlack ? null : createMacBoldBreakRepairer();
+  const sys = createSysTagEscaper();
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk) return "";
+      const mid = md ? md.push(chunk) : mac ? mac.push(chunk) : chunk;
+      return mid ? sys.push(mid) : "";
+    },
+    flush() {
+      const mTail = md ? md.flush() : mac ? mac.flush() : "";
+      const sMid = mTail ? sys.push(mTail) : "";
+      const sTail = sys.flush();
+      return sMid + sTail;
+    },
+    get counts() {
+      return {
+        bold: md ? md.boldFixes : 0,
+        fileLink: md ? md.fileLinkFixes : 0,
+        boldBreak: mac ? mac.boldBreakFixes : 0,
+        sysTag: sys.fixes,
+      };
+    },
+    get fixes() {
+      return (md ? md.boldFixes + md.fileLinkFixes : 0) + (mac ? mac.boldBreakFixes : 0) + sys.fixes;
+    },
+  };
+}
+
+export function repairRenderText(text, opts = {}) {
+  if (typeof text !== "string" || !text) {
+    return { text, fixes: 0, counts: { bold: 0, fileLink: 0, boldBreak: 0, sysTag: 0 } };
+  }
+  const isSlack = Boolean(opts.isSlack);
+  if (!isSlack && text.indexOf("<") < 0 && (text.indexOf("**") < 0 || text.indexOf("\n") < 0)) {
+    return { text, fixes: 0, counts: { bold: 0, fileLink: 0, boldBreak: 0, sysTag: 0 } };
+  }
+  if (isSlack && text.indexOf("**") < 0 && text.indexOf("[") < 0 && text.indexOf("<") < 0) {
+    return { text, fixes: 0, counts: { bold: 0, fileLink: 0, boldBreak: 0, sysTag: 0 } };
+  }
+  const rep = createRenderRepairer(opts);
+  const out = rep.push(text) + rep.flush();
+  return { text: out, fixes: rep.fixes, counts: rep.counts };
+}
+
+function formatRenderLog(counts) {
+  const parts = [];
+  if (counts.bold > 0) parts.push(`bold=${counts.bold}`);
+  if (counts.fileLink > 0) parts.push(`fileLink=${counts.fileLink}`);
+  if (counts.boldBreak > 0) parts.push(`boldBreak=${counts.boldBreak}`);
+  if (counts.sysTag > 0) parts.push(`sysTag=${counts.sysTag}`);
+  return parts.length ? `renderGuard(${parts.join(",")})` : "";
+}
+
 const BASH_ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const BASH_SLEEP_NUM_RE = /^(\d+(?:\.\d+)?)(s|m|h|d)?$/i;
 const BASH_PREFIX_KW = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "time", "nohup", "exec", "command", "builtin"]);
@@ -1056,6 +1976,7 @@ export function repairToolCall(name, raw, opts = {}) {
   } else if (name === "ask_user_question") {
     if (!Array.isArray(args.questions)) return same;
     let cardChanged = false;
+    let macCardChanged = false;
     let btnChanged = false;
     for (const q of args.questions) {
       if (!isObj(q)) continue;
@@ -1065,6 +1986,12 @@ export function repairToolCall(name, raw, opts = {}) {
         if (fixed !== q.question) {
           q.question = fixed;
           cardChanged = true;
+        }
+      } else if (opts?.isSlack === false && typeof q.question === "string") {
+        const fixed = repairMacCardQuestion(q.question);
+        if (fixed !== q.question) {
+          q.question = fixed;
+          macCardChanged = true;
         }
       }
       if (Array.isArray(q.options)) {
@@ -1082,6 +2009,7 @@ export function repairToolCall(name, raw, opts = {}) {
       }
     }
     if (cardChanged) fixes.push("ask_user_question.slackMrkdwn");
+    if (macCardChanged) fixes.push("ask_user_question.macInline");
     if (btnChanged) fixes.push("ask_user_question.buttonChrome");
   } else if (name === "bash") {
     if (typeof args.title !== "string" || args.title.trim() === "") {
@@ -1183,14 +2111,43 @@ function buildRepairOpts(ctx) {
 }
 
 function onEventInner(ev, ctx) {
-  if (!eligible(ctx) || !on(ctx, "repairArgs") || !chatProtocol(ctx)) return undefined;
+  if (!eligible(ctx) || !chatProtocol(ctx)) return undefined;
+  const wantArgs = on(ctx, "repairArgs");
+  const wantRender = ctx?.options?.renderGuard === true;
+  if (!wantArgs && !wantRender) return undefined;
   const ch = ev?.choices?.[0];
   if (!isObj(ch)) return undefined;
   const state = ctx.state;
   if (!isObj(state)) return undefined;
   const delta = isObj(ch.delta) ? ch.delta : null;
-  const tcs = delta && Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0 ? delta.tool_calls : null;
+  const tcs = wantArgs && delta && Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0 ? delta.tool_calls : null;
   const finished = ch.finish_reason !== null && ch.finish_reason !== undefined;
+  let mutated = false;
+
+  if (wantRender) {
+    const hasContent = delta && typeof delta.content === "string" && delta.content.length > 0;
+    if (hasContent) {
+      if (!state.renderGuard) state.renderGuard = createRenderRepairer({ isSlack: Boolean(state.isSlack) });
+      const repaired = state.renderGuard.push(delta.content);
+      if (repaired !== delta.content) {
+        delta.content = repaired;
+        mutated = true;
+      }
+    }
+    if (finished && state.renderGuard) {
+      const tail = state.renderGuard.flush();
+      const logLabel = formatRenderLog(state.renderGuard.counts);
+      state.renderGuard = null;
+      if (tail) {
+        ch.delta = delta || {};
+        ch.delta.content = (typeof ch.delta.content === "string" ? ch.delta.content : "") + tail;
+        mutated = true;
+      }
+      if (logLabel) {
+        console.log(`tool-guard: ${str(ctx.session).trim()} repair ${logLabel}`);
+      }
+    }
+  }
 
   if (tcs) {
     if (!isObj(state.tcBuf)) state.tcBuf = {};
@@ -1198,23 +2155,37 @@ function onEventInner(ev, ctx) {
   }
 
   if (!finished) {
-    if (!tcs) return undefined;
-    const other = Object.keys(delta).some((k) => k !== "tool_calls" && delta[k] !== null && delta[k] !== undefined && delta[k] !== "");
-    if (!other) return null;
-    delete delta.tool_calls;
-    return ev;
+    if (tcs) {
+      const other = Object.keys(delta).some((k) => k !== "tool_calls" && delta[k] !== null && delta[k] !== undefined && delta[k] !== "");
+      if (!other) return null;
+      delete delta.tool_calls;
+      return ev;
+    }
+    if (mutated) {
+      if (delta && delta.content === "") {
+        const other = Object.keys(delta).some((k) => k !== "content" && delta[k] !== null && delta[k] !== undefined && delta[k] !== "");
+        if (!other) return null;
+        delete delta.content;
+      }
+      return ev;
+    }
+    return undefined;
   }
 
-  const buf = state.tcBuf;
-  if (!isObj(buf) || Object.keys(buf).length === 0) return undefined;
-  const calls = heldCalls(buf);
-  state.tcBuf = {};
-  const fixed = [];
-  const out = repairHeld(calls, fixed, buildRepairOpts(ctx));
-  ch.delta = delta || {};
-  ch.delta.tool_calls = out;
-  if (fixed.length) console.log(`tool-guard: ${str(ctx.session).trim()} repair ${fixed.join(",")}`);
-  return ev;
+  if (wantArgs) {
+    const buf = state.tcBuf;
+    if (isObj(buf) && Object.keys(buf).length > 0) {
+      const calls = heldCalls(buf);
+      state.tcBuf = {};
+      const fixed = [];
+      const out = repairHeld(calls, fixed, buildRepairOpts(ctx));
+      ch.delta = ch.delta || delta || {};
+      ch.delta.tool_calls = out;
+      if (fixed.length) console.log(`tool-guard: ${str(ctx.session).trim()} repair ${fixed.join(",")}`);
+      mutated = true;
+    }
+  }
+  return mutated ? ev : undefined;
 }
 
 export function onEvent(ev, ctx) {
@@ -1226,12 +2197,24 @@ export function onEvent(ev, ctx) {
 }
 
 export function onResponse(body, ctx) {
-  if (!eligible(ctx) || !on(ctx, "repairArgs") || !chatProtocol(ctx)) return undefined;
+  if (!eligible(ctx) || !chatProtocol(ctx)) return undefined;
+  const wantArgs = on(ctx, "repairArgs");
+  const wantRender = ctx?.options?.renderGuard === true;
+  if (!wantArgs && !wantRender) return undefined;
   try {
     if (!Array.isArray(body?.choices)) return undefined;
     const fixed = [];
-    const baseOpts = buildRepairOpts(ctx);
+    const baseOpts = wantArgs ? buildRepairOpts(ctx) : null;
+    const isSlack = Boolean(ctx?.state?.isSlack);
     for (const ch of body.choices) {
+      if (wantRender && typeof ch?.message?.content === "string") {
+        const rr = repairRenderText(ch.message.content, { isSlack });
+        if (rr.fixes > 0) {
+          ch.message.content = rr.text;
+          fixed.push(formatRenderLog(rr.counts));
+        }
+      }
+      if (!wantArgs) continue;
       const tcs = ch?.message?.tool_calls;
       if (!Array.isArray(tcs)) continue;
       for (const tc of tcs) {
@@ -1266,6 +2249,11 @@ const SLACK_TOOL_NOTES = {
     "[Slack Card] Keep questions concise so buttons stay visible on one screen, and never open line 1 with a standalone bold heading under header.",
 };
 
+const MAC_TOOL_NOTES = {
+  ask_user_question:
+    "[Mac Card] Put context and exact drafts in the main reply above (markdown or draft-preview); keep card question to one short line naming the target, with no line breaks or duplicated draft body.",
+};
+
 export function hardenToolDefs(tools, customNotes, opts) {
   if (!Array.isArray(tools)) return false;
   const notes = Object.assign({}, TOOL_NOTES);
@@ -1275,11 +2263,20 @@ export function hardenToolDefs(tools, customNotes, opts) {
       if (typeof val === "string" && val.trim()) notes[key] = val;
     }
   }
-  const slackNotes = opts?.isSlack ? Object.assign({}, SLACK_TOOL_NOTES) : null;
-  if (slackNotes && isObj(opts?.slackToolNotes)) {
-    for (const key of Object.keys(opts.slackToolNotes)) {
-      const val = opts.slackToolNotes[key];
-      if (typeof val === "string" && val.trim()) slackNotes[key] = val;
+  const surfaceNotes = opts?.isSlack === true
+    ? Object.assign({}, SLACK_TOOL_NOTES)
+    : opts?.isSlack === false
+      ? Object.assign({}, MAC_TOOL_NOTES)
+      : null;
+  const customSurface = opts?.isSlack === true
+    ? opts?.slackToolNotes
+    : opts?.isSlack === false
+      ? opts?.macToolNotes
+      : null;
+  if (surfaceNotes && isObj(customSurface)) {
+    for (const key of Object.keys(customSurface)) {
+      const val = customSurface[key];
+      if (typeof val === "string" && val.trim()) surfaceNotes[key] = val;
     }
   }
   let changed = false;
@@ -1290,8 +2287,8 @@ export function hardenToolDefs(tools, customNotes, opts) {
     if (Object.prototype.hasOwnProperty.call(notes, holder.name) && notes[holder.name]) {
       extras.push(notes[holder.name]);
     }
-    if (slackNotes && Object.prototype.hasOwnProperty.call(slackNotes, holder.name) && slackNotes[holder.name]) {
-      extras.push(slackNotes[holder.name]);
+    if (surfaceNotes && Object.prototype.hasOwnProperty.call(surfaceNotes, holder.name) && surfaceNotes[holder.name]) {
+      extras.push(surfaceNotes[holder.name]);
     }
     for (const note of extras) {
       const d = holder.description;
@@ -1845,6 +2842,7 @@ export function onRequest(body, ctx) {
         hardenToolDefs(body?.tools, ctx?.options?.toolNotes, {
           isSlack,
           slackToolNotes: ctx?.options?.slackToolNotes,
+          macToolNotes: ctx?.options?.macToolNotes,
         })
       ) {
         changed = true;

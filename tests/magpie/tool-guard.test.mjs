@@ -8,11 +8,14 @@ import {
   applyErrorGate,
   bashTitle,
   checkBashGuardrail,
+  createRenderRepairer,
   detectCallerTag,
   hardenToolDefs,
   onEvent,
   onRequest,
   onResponse,
+  repairMacCardQuestion,
+  repairRenderText,
   repairSlackCardQuestion,
   repairToolCall,
   rewriteReplScreenshots,
@@ -186,6 +189,27 @@ test("ask_user_question flattens Slack markdown and unnumbers approval action bu
   const parsed = JSON.parse(r.arguments);
   assert.equal(parsed.questions[0].question, "Proceed?\nDetails");
   assert.deepEqual(parsed.questions[0].options.map((o) => o.label), ["Send", "Don't send"]);
+
+  const macFlat = repairMacCardQuestion("## 제목\n\n**대상**: `wiki:1999/처음`\n> *초안* 본문\n---\n[문서](file:///tmp/a.txt) [[노트]]");
+  assert.equal(macFlat, "제목 대상: `wiki:1999/처음` 초안 본문 문서 노트");
+
+  const rMac = repairToolCall(
+    "ask_user_question",
+    JSON.stringify({
+      questions: [
+        {
+          header: "프로필 수정",
+          question: "**5곳 프로필**\n> 이대로 바꿀까?",
+          options: [{ label: "1. confirm" }, { label: "2. hold" }],
+        },
+      ],
+    }),
+    { isSlack: false },
+  );
+  assert.deepEqual(rMac.fixes, ["ask_user_question.macInline", "ask_user_question.buttonChrome"]);
+  const parsedMac = JSON.parse(rMac.arguments);
+  assert.equal(parsedMac.questions[0].question, "5곳 프로필 이대로 바꿀까?");
+  assert.deepEqual(parsedMac.questions[0].options.map((o) => o.label), ["Confirm", "Hold"]);
 });
 
 test("hardenToolDefs appends lean English notes, gates Slack card notes to Slack, and is idempotent", () => {
@@ -220,6 +244,14 @@ test("hardenToolDefs appends lean English notes, gates Slack card notes to Slack
   );
   assert.match(slackTools[0].function.description, /English action pairs/);
   assert.match(slackTools[0].function.description, /\[Slack Card\] Keep <=180 chars\./);
+  assert.doesNotMatch(slackTools[0].function.description, /\[Mac Card\]/);
+
+  const macTools = [{ type: "function", function: { name: "ask_user_question", description: "Ask user." } }];
+  assert.equal(hardenToolDefs(macTools, undefined, { isSlack: false }), true);
+  assert.equal(hardenToolDefs(macTools, undefined, { isSlack: false }), false);
+  assert.match(macTools[0].function.description, /English action pairs/);
+  assert.match(macTools[0].function.description, /\[Mac Card\] Put context and exact drafts in the main reply above/);
+  assert.doesNotMatch(macTools[0].function.description, /\[Slack Card\]/);
 
   const customTools = [{ type: "function", function: { name: "ask_user_question", description: "Ask." } }];
   assert.equal(hardenToolDefs(customTools, { ask_user_question: "[Custom] Short prompt." }), true);
@@ -798,4 +830,225 @@ test("callerPolicies enforces onRequest stripping/redaction and onResponse/onEve
   };
   assert.equal(onRequest(workerBody, workerCtx), undefined);
   assert.equal(workerBody.tools.length, 1);
+});
+
+test("renderGuard repairs Slack bold flanking, dead file links, and system_message tags across arbitrary chunk splits", () => {
+  const sample = [
+    '적용은 **전처리(Vorerfassung)**만 하고, **"초기 빌더"**로 묶어.',
+    "발주는 **`12/23(수)`**로 당기고, **「내 활동」**에 띄워.",
+    "사용량은 **2.9%**뿐이야. 안전 케이스: **전처리(Vorerfassung)**, 다음 단계.",
+    "문서는 [AGENTS.md](file:///home/demo/AGENTS.md#L16)와 [설정](chrome-extension://abc/main.html) 봐.",
+    "중첩 [바깥 [map.md](file:///tmp/map.md)]랑 **[notes.md](file:///tmp/notes.md)**는, **[foo(bar)](file:///tmp/fb)**도 확인.",
+    "웹 링크 [문서](https://example.com)와 이미지 ![증거](file:///tmp/proof.png), 코드 `[keep.md](file:///tmp/k)`는 유지.",
+    "멘션 <@UBOT123>와 비교 a <= b는 유지하고 <system_message>원본</system_message>랑 <<system_message>만 치환.",
+    "인라인 코드 `**전처리(Vorerfassung)**만`과 `<system_message>` 안쪽:",
+    "```markdown",
+    "**펜스 안(Vorerfassung)**만과 [펜스.md](file:///tmp/p)는 유지, <system_message>태그만 치환</system_message>",
+    "```",
+    "펜스 밖 **다시(테스트)**도 고친다.",
+  ].join("\n");
+
+  const whole = repairRenderText(sample, { isSlack: true });
+  assert.equal(whole.counts.bold, 7);
+  assert.equal(whole.counts.fileLink, 5);
+  assert.equal(whole.counts.sysTag, 6);
+  assert.equal(whole.fixes, 18);
+  assert.ok(whole.text.includes("(Vorerfassung)\u2060**만"));
+  assert.ok(whole.text.includes('"초기 빌더"\u2060**로'));
+  assert.ok(whole.text.includes("`12/23(수)`\u2060**로"));
+  assert.ok(whole.text.includes("「내 활동」\u2060**에"));
+  assert.ok(whole.text.includes("2.9%\u2060**뿐"));
+  assert.ok(whole.text.includes("**전처리(Vorerfassung)**, 다음"));
+  assert.ok(whole.text.includes("문서는 AGENTS.md와 설정 봐."));
+  assert.ok(whole.text.includes("중첩 [바깥 map.md]랑 **notes.md**는, **foo(bar)\u2060**도 확인."));
+  assert.ok(whole.text.includes("[문서](https://example.com)"));
+  assert.ok(whole.text.includes("![증거](file:///tmp/proof.png)"));
+  assert.ok(whole.text.includes("`[keep.md](file:///tmp/k)`"));
+  assert.ok(whole.text.includes("<@UBOT123>"));
+  assert.ok(whole.text.includes("a <= b"));
+  assert.ok(whole.text.includes("\u2039system_message\u203a원본\u2039/system_message\u203a"));
+  assert.ok(whole.text.includes("<\u2039system_message\u203a만"));
+  assert.ok(whole.text.includes("`\u2039system_message\u203a`"));
+  assert.ok(whole.text.includes("**펜스 안(Vorerfassung)**만과 [펜스.md](file:///tmp/p)는 유지, \u2039system_message\u203a태그만 치환\u2039/system_message\u203a"));
+  assert.ok(whole.text.includes("**다시(테스트)\u2060**도"));
+
+  for (const step of [1, 3, 7]) {
+    const rep = createRenderRepairer({ isSlack: true });
+    let out = "";
+    for (let i = 0; i < sample.length; i += step) {
+      out += rep.push(sample.slice(i, i + step));
+    }
+    out += rep.flush();
+    assert.equal(out, whole.text, `step=${step}`);
+    assert.deepEqual(rep.counts, whole.counts, `counts step=${step}`);
+  }
+
+  const macWhole = repairRenderText(sample, { isSlack: false });
+  assert.equal(macWhole.counts.bold, 0);
+  assert.equal(macWhole.counts.fileLink, 0);
+  assert.equal(macWhole.counts.sysTag, 6);
+  assert.ok(macWhole.text.includes("[AGENTS.md](file:///home/demo/AGENTS.md#L16)"));
+  assert.ok(macWhole.text.includes("**전처리(Vorerfassung)**만"));
+  assert.ok(!macWhole.text.includes("<system_message>"));
+  assert.ok(!macWhole.text.includes("</system_message>"));
+
+  const withEmoji = "이모지 🚀 **테스트(OK)**만 끝";
+  const wholeEmoji = repairRenderText(withEmoji, { isSlack: true });
+  const repE = createRenderRepairer({ isSlack: true });
+  let outE = "";
+  for (let i = 0; i < withEmoji.length; i += 3) {
+    outE += repE.push(withEmoji.slice(i, i + 3));
+  }
+  outE += repE.flush();
+  assert.equal(outE, wholeEmoji.text);
+  assert.equal(repE.counts.bold, 1);
+});
+
+test("renderGuard streams through onEvent and onResponse when opted in and respects Slack vs Mac scope", () => {
+  const slackCtx = { agent: "aside", session: "s-rg-1", state: { isSlack: true }, options: { renderGuard: true } };
+  const chunks = ["적용은 **전처리(Vorerfassung)", "*", "*만 [a.md](fi", "le:///a) <sys", "tem_message> 끝"];
+  let acc = "";
+  for (const part of chunks) {
+    const ev = { choices: [{ delta: { content: part }, finish_reason: null }] };
+    const res = onEvent(ev, slackCtx);
+    if (res === null) continue;
+    const outEv = res === undefined ? ev : res;
+    if (typeof outEv.choices[0].delta.content === "string") acc += outEv.choices[0].delta.content;
+  }
+  const finEv = { choices: [{ delta: {}, finish_reason: "stop" }] };
+  const finRes = onEvent(finEv, slackCtx);
+  const finalEv = finRes === undefined ? finEv : finRes;
+  if (typeof finalEv.choices[0].delta.content === "string") acc += finalEv.choices[0].delta.content;
+  assert.equal(acc, "적용은 **전처리(Vorerfassung)\u2060**만 a.md \u2039system_message\u203a 끝");
+
+  const plainCtx = { agent: "aside", session: "s-rg-plain", state: { isSlack: true }, options: { renderGuard: true } };
+  const plainEv = { choices: [{ delta: { content: "그냥 평문 조각이야" }, finish_reason: null }] };
+  assert.equal(onEvent(plainEv, plainCtx), undefined);
+
+  const defaultCtx = { agent: "aside", session: "s-rg-off", state: { isSlack: true }, options: {} };
+  const bodyOff = { choices: [{ message: { content: "**전처리(Vorerfassung)**만 <system_message>" } }] };
+  assert.equal(onResponse(bodyOff, defaultCtx), undefined);
+  assert.equal(bodyOff.choices[0].message.content, "**전처리(Vorerfassung)**만 <system_message>");
+
+  const macCtx = { agent: "aside", session: "s-rg-mac", state: { isSlack: false }, options: { renderGuard: true } };
+  const bodyMac = { choices: [{ message: { content: "**전처리(Vorerfassung)**만 [a.md](file:///a) <system_message>" } }] };
+  assert.notEqual(onResponse(bodyMac, macCtx), undefined);
+  assert.equal(bodyMac.choices[0].message.content, "**전처리(Vorerfassung)**만 [a.md](file:///a) \u2039system_message\u203a");
+
+  const bodySlack = { choices: [{ message: { content: "**전처리(Vorerfassung)**만 [a.md](file:///a) <system_message>" } }] };
+  assert.notEqual(onResponse(bodySlack, slackCtx), undefined);
+  assert.equal(bodySlack.choices[0].message.content, "**전처리(Vorerfassung)\u2060**만 a.md \u2039system_message\u203a");
+});
+
+test("renderGuard inserts blank line after standalone bold headers on Mac across arbitrary chunk splits without breaking lists or fences", () => {
+  const sample = [
+    "**지금 상태**",
+    "`/Applications/Demo.app`이 이미 설치돼 있어.",
+    "",
+    "1. **`AGENTS.md`는 심볼릭 링크 한 줄이면 해결돼**",
+    "   어제 채운 파일은 그대로 쓸 수 있어.",
+    "2. **들여쓰기 없는 목록 항목**",
+    "이어지는 본문도 목록 안으로 정렬돼.",
+    "",
+    "- **연속 항목 1**",
+    "- **연속 항목 2**",
+    "  - **하위 항목**",
+    "",
+    "**이미 빈 줄 있음**",
+    "",
+    "여긴 그대로 둬야 해.",
+    "**인라인 라벨**: 같은 줄 본문",
+    "다음 줄은 건드리지 않아.",
+    "**A**와 **B**",
+    "단독 볼드가 아니니 그대로.",
+    "**제목 뒤 코드 펜스**",
+    "```markdown",
+    "**펜스 안 제목**",
+    "펜스 안 본문",
+    "```",
+    "**제목 뒤 구분선**",
+    "***",
+    "**제목 뒤 인용**",
+    "> 인용 줄",
+    "**제목 뒤 또 제목**",
+    "**둘째 제목**",
+    "본문 끝.",
+  ].join("\n");
+
+  const expected = [
+    "**지금 상태**",
+    "",
+    "`/Applications/Demo.app`이 이미 설치돼 있어.",
+    "",
+    "1. **`AGENTS.md`는 심볼릭 링크 한 줄이면 해결돼**",
+    "",
+    "   어제 채운 파일은 그대로 쓸 수 있어.",
+    "2. **들여쓰기 없는 목록 항목**",
+    "",
+    "   이어지는 본문도 목록 안으로 정렬돼.",
+    "",
+    "- **연속 항목 1**",
+    "- **연속 항목 2**",
+    "  - **하위 항목**",
+    "",
+    "**이미 빈 줄 있음**",
+    "",
+    "여긴 그대로 둬야 해.",
+    "**인라인 라벨**: 같은 줄 본문",
+    "다음 줄은 건드리지 않아.",
+    "**A**와 **B**",
+    "단독 볼드가 아니니 그대로.",
+    "**제목 뒤 코드 펜스**",
+    "```markdown",
+    "**펜스 안 제목**",
+    "펜스 안 본문",
+    "```",
+    "**제목 뒤 구분선**",
+    "***",
+    "**제목 뒤 인용**",
+    "> 인용 줄",
+    "**제목 뒤 또 제목**",
+    "",
+    "**둘째 제목**",
+    "",
+    "본문 끝.",
+  ].join("\n");
+
+  const whole = repairRenderText(sample, { isSlack: false });
+  assert.equal(whole.text, expected);
+  assert.equal(whole.counts.boldBreak, 5);
+  assert.equal(whole.counts.bold, 0);
+  assert.equal(whole.counts.fileLink, 0);
+  assert.equal(whole.counts.sysTag, 0);
+
+  for (const step of [1, 2, 5, 11]) {
+    const rep = createRenderRepairer({ isSlack: false });
+    let out = "";
+    for (let i = 0; i < sample.length; i += step) {
+      out += rep.push(sample.slice(i, i + step));
+    }
+    out += rep.flush();
+    assert.equal(out, expected, `mac step=${step}`);
+    assert.deepEqual(rep.counts, whole.counts, `mac counts step=${step}`);
+  }
+
+  const slackWhole = repairRenderText(sample, { isSlack: true });
+  assert.equal(slackWhole.counts.boldBreak, 0);
+  assert.ok(slackWhole.text.includes("1. **`AGENTS.md`는 심볼릭 링크 한 줄이면 해결돼**\n   어제 채운 파일은"));
+
+  const macCtx = { agent: "aside", session: "s-rg-mac-boldbreak", state: { isSlack: false }, options: { renderGuard: true } };
+  const chunks = ["1. **`AGENTS.md`는 해결돼**", "\n", "   어제 채운 파일"];
+  let acc = "";
+  for (const part of chunks) {
+    const ev = { choices: [{ delta: { content: part }, finish_reason: null }] };
+    const res = onEvent(ev, macCtx);
+    if (res === null) continue;
+    const outEv = res === undefined ? ev : res;
+    if (typeof outEv.choices[0].delta.content === "string") acc += outEv.choices[0].delta.content;
+  }
+  const finEv = { choices: [{ delta: {}, finish_reason: "stop" }] };
+  const finRes = onEvent(finEv, macCtx);
+  const finalEv = finRes === undefined ? finEv : finRes;
+  if (typeof finalEv.choices[0].delta.content === "string") acc += finalEv.choices[0].delta.content;
+  assert.equal(acc, "1. **`AGENTS.md`는 해결돼**\n\n   어제 채운 파일");
 });

@@ -206,13 +206,105 @@ function withHeaderGap(root) {
   return lines.join("\n");
 }
 
+const BOLD_FLANK_PUNCT = /[\p{P}\p{S}]/u;
+const BOLD_FLANK_WS = /\s/;
+const isFlankWs = (ch) => !ch || BOLD_FLANK_WS.test(ch);
+const isFlankPunct = (ch) => Boolean(ch) && BOLD_FLANK_PUNCT.test(ch);
+const isFlankWord = (ch) => Boolean(ch) && !isFlankWs(ch) && !isFlankPunct(ch);
+
+function hasBoldFlankingError(part) {
+  if (!part.includes("**")) return false;
+  const text = part.replace(/```[\s\S]*?```/g, "");
+  let inBold = false;
+  let codeTicks = 0;
+  let prev = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\n") {
+      if (prev === "\n") {
+        inBold = false;
+        codeTicks = 0;
+        prev = "";
+      } else {
+        prev = "\n";
+      }
+      i += 1;
+      continue;
+    }
+    if (codeTicks > 0) {
+      if (ch === "`") {
+        let j = i;
+        while (j < text.length && text[j] === "`") j += 1;
+        if (j - i === codeTicks) codeTicks = 0;
+        prev = "`";
+        i = j;
+        continue;
+      }
+      const cp = text.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      prev = text.slice(i, i + step);
+      i += step;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      const cp = text.codePointAt(i + 1);
+      const step = cp > 0xffff ? 2 : 1;
+      prev = text.slice(i + 1, i + 1 + step);
+      i += 1 + step;
+      continue;
+    }
+    if (ch === "`") {
+      let j = i;
+      while (j < text.length && text[j] === "`") j += 1;
+      const run = j - i;
+      const nextPara = text.indexOf("\n\n", j);
+      const limit = nextPara < 0 ? text.length : nextPara;
+      const rest = text.slice(j, limit);
+      const closeRe = new RegExp(`(?<!\`)\`{${run}}(?!\`)`);
+      if (closeRe.test(rest)) codeTicks = run;
+      prev = "`";
+      i = j;
+      continue;
+    }
+    if (ch === "*") {
+      let j = i;
+      while (j < text.length && text[j] === "*") j += 1;
+      const run = j - i;
+      if (run === 2) {
+        const nextCp = j < text.length ? text.codePointAt(j) : 0;
+        const next = j < text.length ? text.slice(j, j + (nextCp > 0xffff ? 2 : 1)) : "";
+        if (!inBold) {
+          if (!isFlankWs(next)) {
+            if (isFlankPunct(next) && isFlankWord(prev)) return true;
+            inBold = true;
+          }
+        } else if (!isFlankWs(prev)) {
+          if (isFlankPunct(prev) && isFlankWord(next)) return true;
+          inBold = false;
+        }
+      }
+      prev = "*";
+      i = j;
+      continue;
+    }
+    const cp = text.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    prev = text.slice(i, i + step);
+    i += step;
+  }
+  return false;
+}
+
 function commonErrors(part, flag) {
   const plain = part.replace(CODE_SPANS, "");
   if (/[—–]/.test(plain)) flag("dash", "em dashes and en dashes are not allowed; use commas or colons");
   if (/^#{1,6}\s/m.test(plain)) flag("heading", "markdown # headings are not allowed; use one bold header line");
   if (/^---+\s*$/m.test(plain)) flag("horizontal_rule", `--- horizontal rules are not allowed; use a blank line or ${THREAD_MARKER}`);
   if (/^1\.\s+[^/\n]+\/\s*2\.\s+/m.test(plain)) flag("inline_choices", "numbered choices must not be packed onto one slash-separated line");
-  if (/\*\*[^*\n]*`\*\*|\*\*`[^`\n]*\*\*/.test(part)) flag("bold_backtick", "bold markers overlap backticks and break Slack markdown; keep labels plain");
+  const hasBoldBacktick = /\*\*[^*\n]*`\*\*|\*\*`[^`\n]*\*\*/.test(part);
+  if (hasBoldBacktick) flag("bold_backtick", "bold markers overlap backticks and break Slack markdown; keep labels plain");
+  else if (hasBoldFlankingError(part)) flag("bold_flanking", "bold markers next to punctuation and a following word break Slack markdown; move punctuation outside or avoid bold there");
   let previousNumbered = false;
   for (const line of part.split("\n")) {
     const stripped = line.trim();

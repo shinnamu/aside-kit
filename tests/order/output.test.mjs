@@ -103,6 +103,11 @@ test("validateOutput forbids --- rules, dashes, headings and the four B6-3 misma
   assert.equal(validateOutput("```\n---\n```\n\nfine", relaxed).ok, true);
   assert.equal(validateOutput("2. alpha\n3. beta", relaxed).errors[0].code, "numbering");
   assert.equal(validateOutput("Run **`npm test`** now", relaxed).errors[0].code, "bold_backtick");
+  assert.equal(validateOutput("적용은 **전처리(Vorerfassung)**만 한다", relaxed).errors[0].code, "bold_flanking");
+  assert.equal(validateOutput('이건 **"초기 빌더"**로 읽힌다', relaxed).errors[0].code, "bold_flanking");
+  assert.equal(validateOutput("적용은 **전처리(Vorerfassung)**, 다음 단계", relaxed).ok, true);
+  assert.equal(validateOutput("적용은 **전처리(Vorerfassung)\u200b**만 한다", relaxed).ok, true);
+  assert.equal(validateOutput("코드 안 `**전처리(Vorerfassung)**만`은 통과", relaxed).ok, true);
   assert.equal(validateOutput("1. alpha / 2. beta", relaxed).errors[0].code, "inline_choices");
   assert.equal(validateOutput("**a1 / task one**\nstuck", { requireClosing: false }).ok, true, "a missing blank line after the header is inserted, not refused");
 });
