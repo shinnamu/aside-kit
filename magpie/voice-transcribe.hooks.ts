@@ -96,6 +96,10 @@ function isWrapperUserMsg(m: any): boolean {
   return /^<(?:system-reminder|system_message)>[\s\S]*<\/(?:system-reminder|system_message)>$/.test(t);
 }
 
+function isAttachmentWrapperText(t: string): boolean {
+  return /^<system_message>\s*User attached the following files:/i.test(t.trim());
+}
+
 export function isToolTurn(msgs: any[]): boolean {
   if (!Array.isArray(msgs) || msgs.length === 0) return false;
   let i = msgs.length - 1;
@@ -106,7 +110,7 @@ export function isToolTurn(msgs: any[]): boolean {
       if (Array.isArray(m.content) && m.content.some((b: any) => b?.type === "tool_result")) {
         return true;
       }
-      if (hasImageBlock(m) || isWrapperUserMsg(m)) {
+      if (hasImageBlock(m) || (isWrapperUserMsg(m) && !isAttachmentWrapperText(textOf(m)))) {
         i--;
         continue;
       }
@@ -265,7 +269,8 @@ export function findPendingAudioRefs(msgs: any[]): string[] {
     if (m?.role !== "user") continue;
     const t = textOf(m);
     if (!AUDIO_EXT_QUICK_RE.test(t)) continue;
-    if (isWrapperUserMsg(m) || t.includes(VOICE_TAG) || t.includes(LEGACY_VOICE_TAG)) continue;
+    if (t.includes(VOICE_TAG) || t.includes(LEGACY_VOICE_TAG)) continue;
+    if (isWrapperUserMsg(m) && !isAttachmentWrapperText(t)) continue;
     for (const ref of extractAudioRefsFromText(t)) candidateRefs.push(ref);
   }
   if (candidateRefs.length === 0) return [];

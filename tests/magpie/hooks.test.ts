@@ -337,6 +337,40 @@ test("slack-thread maps ownerUserId to ownerName when configured", async () => {
   expect(body.messages[2].content).toContain("- Owner: Earlier owner note");
 });
 
+test("voice-transcribe extracts audio refs from separate Aside attachment <system_message> wrappers", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "aside-kit-voice-wrap-"));
+  try {
+    const sessionsRoot = path.join(dir, "sessions");
+    const attDir = path.join(sessionsRoot, "2026-12-13_WWRAP1", "attachments");
+    mkdirSync(attDir, { recursive: true });
+    const actualFile = path.join(attDir, "uuid-Audio_Clip.m4a");
+    writeFileSync(actualFile, "fake-audio");
+
+    const attWrapper = U(
+      '<system_message>\nUser attached the following files:\n1. File: "./attachments/uuid-Audio_Clip.m4a"\n</system_message>',
+    );
+    const plainList = U("Attached files:\n1. Audio Clip (2026-12-13 12:25:52).m4a");
+    const otherWrapper = U('<system_message>\nOther agents:\nFile: "./attachments/ignored.m4a"\n</system_message>');
+
+    expect(findPendingAudioRefs([otherWrapper, attWrapper, plainList])).toEqual([
+      "./attachments/uuid-Audio_Clip.m4a",
+    ]);
+    expect(isToolTurn([U("hi"), A(""), T, attWrapper])).toBe(false);
+
+    const body = { messages: [slackChannelMetaMsg(), attWrapper, plainList] };
+    const changed = await applyVoiceTranscribe(
+      body,
+      { agent: "aside", session: "WWRAP1" },
+      { sessionsRoot, runner: async () => ({ status: "ok", text: "from wrapper" }) },
+    );
+    expect(changed).toBe(true);
+    expect(body.messages).toHaveLength(4);
+    expect(body.messages[3].content).toContain('- "from wrapper" (file:uuid-Audio_Clip.m4a)');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("slack-thread prefers customized bot username over bot_profile.name and falls back when username is empty or missing", async () => {
   const body = {
     messages: [slackChannelMetaMsg(), U("Current turn")],
